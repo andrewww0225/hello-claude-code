@@ -31,6 +31,7 @@ $fs = [IO.File]::Open("$Dir\lockfile", 'Open', 'Read', 'ReadWrite')
 $sr = New-Object IO.StreamReader($fs); $parts = $sr.ReadToEnd().Split(':'); $sr.Close()
 $port = $parts[2]; $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("riot:$($parts[3])"))
 $parts = $null
+if ($port -notmatch '^\d{2,5}$') { "lockfile 格式不對，這次不連線。"; return }   # 只連 127.0.0.1 的數字埠
 
 if (-not ('LcuTrust' -as [type])) {
 Add-Type @"
