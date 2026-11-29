@@ -105,7 +105,12 @@ git -C $Site fetch -q origin
 $ahead = git -C $Site rev-list --count origin/main..HEAD
 if ($LASTEXITCODE -ne 0) { "⚠ 讀不到 origin/main，這次不推。"; return }
 if ([int]$ahead -gt 0) { "⚠ 網站資料夾已有 $ahead 個沒推的提交，為了不連帶推出去，這次不推。"; return }
-if ([int](git -C $Site rev-list --count HEAD..origin/main) -gt 0) { "⚠ GitHub 上有比本機新的提交，請先在網站資料夾 git pull 再跑。"; return }
+# GitHub 上有新的提交（例如從別處合併的 PR）：本機沒有自己的提交，所以可以安全地快轉跟上
+if ([int](git -C $Site rev-list --count HEAD..origin/main) -gt 0) {
+  git -C $Site merge -q --ff-only origin/main
+  if ($LASTEXITCODE -ne 0) { "⚠ GitHub 上有比本機新的提交，自動跟上失敗，請在網站資料夾手動 git pull 再跑。"; return }
+  "（先跟上 GitHub 上的新提交）"
+}
 if (-not (git -C $Site status --porcelain -- fitness/jj.json)) { "jj.json 沒有變動，不用推。"; return }
 git -C $Site add -- fitness/jj.json
 git -C $Site commit -q -m "jj: $losses losses" -- fitness/jj.json
