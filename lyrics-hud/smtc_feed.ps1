@@ -1,6 +1,8 @@
 # Prints the Windows media sessions (the ones in the volume-key media flyout)
-# as one JSON line every 300 ms. Read-only; started by lyrics_hud.py.
+# as one JSON line every 300 ms; started by lyrics_hud.py.
 # Cover art is sent once per song as a square PNG (base64) in the "art" field.
+# Reads playback commands from stdin, one per line: "<prev|playpause|next> <app id>".
+# A command only goes to the session of that app id (never to other players).
 param([int]$ArtSize = 96)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
@@ -48,12 +50,41 @@ function Convert-Art([byte[]]$bytes) {
     } finally { $img.Dispose() }
 }
 
+function Send-MediaCommand([string]$line) {
+    $cmd, $app = $line.Trim() -split '\s+', 2
+    if (-not $app) { return }
+    foreach ($s in $mgr.GetSessions()) {
+        if ([string]$s.SourceAppUserModelId -ne $app) { continue }
+        $op = switch ($cmd) {
+            'prev'      { $s.TrySkipPreviousAsync() }
+            'playpause' { $s.TryTogglePlayPauseAsync() }
+            'next'      { $s.TrySkipNextAsync() }
+        }
+        if ($op) { try { $null = Wait-Op $op ([bool]) } catch { } }
+        return
+    }
+}
+
+# Commands arrive on stdin; read them without blocking the 300 ms loop.
+$cmdIn = New-Object System.IO.StreamReader ([Console]::OpenStandardInput()), ([System.Text.Encoding]::UTF8)
+$pending = $cmdIn.ReadLineAsync()
+function Invoke-Pending {
+    # runs every command that has arrived; exits when the parent closed stdin
+    while ($script:pending.IsCompleted) {
+        $line = $script:pending.Result
+        if ($null -eq $line) { exit }
+        Send-MediaCommand $line
+        $script:pending = $cmdIn.ReadLineAsync()
+    }
+}
+
 # Windows often updates the title first and the cover a moment later, so a cover
 # is (re)sent whenever the song OR the cover image itself changes, per app.
 $md5 = [System.Security.Cryptography.MD5]::Create()
 $lastThumb = @{}  # app id -> hash of the last cover bytes
 $lastKey = @{}    # app id -> last "title`nartist"
 while ($true) {
+    Invoke-Pending
     $out = @()
     foreach ($s in $mgr.GetSessions()) {
         try {
@@ -87,5 +118,6 @@ while ($true) {
         [Console]::Out.WriteLine((ConvertTo-Json -InputObject @($out) -Compress -Depth 3))
         [Console]::Out.Flush()
     } catch { exit }  # parent closed the pipe
-    Start-Sleep -Milliseconds 300
+    # wait up to 300 ms, but react to a button press at once
+    for ($i = 0; $i -lt 6 -and -not $pending.IsCompleted; $i++) { Start-Sleep -Milliseconds 50 }
 }

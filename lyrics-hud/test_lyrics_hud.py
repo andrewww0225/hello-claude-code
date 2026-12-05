@@ -161,6 +161,52 @@ class FeedCtlTest(unittest.TestCase):
         self.assertTrue(ctl.proc.killed)
         self.assertEqual((ctl.art_px, ctl.restarting), (90, True))
 
+    def test_send_writes_one_command_line_to_the_feed(self):
+        import io
+
+        class FakeProc:
+            def __init__(self): self.stdin = io.BytesIO()
+            def poll(self): return None
+        ctl = h.FeedCtl(72)
+        self.assertFalse(ctl.send("next", PEAR))          # feed not running yet
+        ctl.proc = FakeProc()
+        self.assertTrue(ctl.send("next", PEAR))
+        self.assertTrue(ctl.send("playpause", PEAR))
+        self.assertEqual(ctl.proc.stdin.getvalue().decode(), f"next {PEAR}\nplaypause {PEAR}\n")
+        # unknown command, no app, or an app id that would inject a second line: nothing sent
+        self.assertFalse(ctl.send("stop", PEAR))
+        self.assertFalse(ctl.send("next", None))
+        self.assertFalse(ctl.send("next", "x\nnext MSEdge"))
+        self.assertEqual(ctl.proc.stdin.getvalue().count(b"\n"), 2)
+
+    def test_send_survives_a_closed_pipe(self):
+        class Closed:
+            class stdin:
+                @staticmethod
+                def write(b): raise OSError("pipe closed")
+            def poll(self): return None
+        ctl = h.FeedCtl(72)
+        ctl.proc = Closed()
+        self.assertFalse(ctl.send("next", PEAR))
+
+    def test_state_remembers_which_app_to_control(self):
+        st = h.State()
+        st.feed(sess(PEAR, "song", "Playing"))
+        self.assertEqual(st.app, PEAR)
+
+
+class Controls(unittest.TestCase):
+    def test_button_under_cursor(self):
+        rect = (100, 50, 90)  # cover at x 100..189, y 50..139
+        self.assertEqual(h.control_at(100, 50, rect), "prev")
+        self.assertEqual(h.control_at(129, 90, rect), "prev")
+        self.assertEqual(h.control_at(130, 90, rect), "playpause")
+        self.assertEqual(h.control_at(160, 90, rect), "next")
+        self.assertEqual(h.control_at(189, 139, rect), "next")
+        for outside in [(99, 90), (190, 90), (150, 49), (150, 140)]:
+            self.assertIsNone(h.control_at(*outside, rect))
+        self.assertIsNone(h.control_at(0, 0, (0, 0, 0)))  # cover not placed yet
+
 
 if __name__ == "__main__":
     unittest.main()
