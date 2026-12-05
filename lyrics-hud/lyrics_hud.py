@@ -7,9 +7,12 @@ Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
 Lyrics come from LRCLIB (https://lrclib.net).
 
 Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
+Hover over the cover for previous / play-pause / next buttons.
 Global hotkeys:
   Ctrl+Alt+L  show / hide the drag grip
   Ctrl+Alt+H  hide / show
+  Ctrl+Alt+P  play / pause
+  Ctrl+Alt+,  previous song              Ctrl+Alt+.  next song
   Ctrl+Alt+]  lyrics 0.25 s earlier      Ctrl+Alt+[  lyrics 0.25 s later
   Ctrl+Alt+=  bigger text                Ctrl+Alt+-  smaller text
   Ctrl+Alt+Q  quit
@@ -200,6 +203,7 @@ class State:
     def __init__(self):
         self.lock = threading.Lock()
         self.key = None
+        self.app = None  # app id of the session being followed (playback commands go here)
         self.title = self.artist = ""
         self.status = "讀取媒體資訊中…"
         self.lyrics = {"kind": "loading", "lines": [], "source": ""}
@@ -233,6 +237,7 @@ class State:
         key = ((s.get("title") or "").strip(), (s.get("artist") or "").strip())
         with self.lock:
             self.status = None
+            self.app = s.get("app") or None
             changed = key != self.key
             if changed:
                 self.key, (self.title, self.artist) = key, key
@@ -267,12 +272,30 @@ def feed_command(art_px: int) -> list[str]:
             "-File", FEED_SCRIPT, "-ArtSize", str(art_px)]
 
 
+MEDIA_COMMANDS = ("prev", "playpause", "next")
+
+
 class FeedCtl:
-    """Lets the UI restart the media feed, e.g. to get covers at a new size."""
+    """Lets the UI restart the media feed (e.g. to get covers at a new size)
+    and send it playback commands."""
 
     def __init__(self, art_px: int):
         self.art_px, self.proc, self.restarting = art_px, None, False
         self.music_only = True
+
+    def send(self, cmd: str, app: str | None) -> bool:
+        """Ask the feed to send prev / playpause / next to the session of `app`."""
+        if cmd not in MEDIA_COMMANDS or not app or any(c in app for c in "\r\n"):
+            return False
+        p = self.proc
+        if p is None or p.poll() is not None or p.stdin is None:
+            return False
+        try:
+            p.stdin.write(f"{cmd} {app}\n".encode("utf-8"))
+            p.stdin.flush()
+            return True
+        except (OSError, ValueError):  # feed just exited / is restarting
+            return False
 
     def restart(self, art_px: int):
         if art_px == self.art_px:
@@ -286,7 +309,7 @@ class FeedCtl:
 def feed_loop(st: State, stop: threading.Event, ctl: FeedCtl):
     while not stop.is_set():
         try:
-            proc = subprocess.Popen(feed_command(ctl.art_px), stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(feed_command(ctl.art_px), stdout=subprocess.PIPE, stdin=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, creationflags=0x08000000)  # no window
         except OSError:
             log.exception("could not start media feed")
@@ -330,6 +353,7 @@ user32.SetWindowLongW.restype = ctypes.c_long
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, ctypes.c_uint]
 user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_LAYERED = 0x20, 0x80, 0x80000
@@ -340,7 +364,17 @@ SWP_FRAMECHANGED = 0x20
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 WM_HOTKEY = 0x0312
 HOTKEYS = {1: (0x4C, "lock"), 2: (0x48, "hide"), 3: (0xDD, "earlier"),
-           4: (0xDB, "later"), 5: (0xBB, "bigger"), 6: (0xBD, "smaller"), 7: (0x51, "quit")}
+           4: (0xDB, "later"), 5: (0xBB, "bigger"), 6: (0xBD, "smaller"), 7: (0x51, "quit"),
+           8: (0x50, "playpause"), 9: (0xBC, "prev"), 10: (0xBE, "next")}  # P , .
+
+
+def control_at(px: int, py: int, rect) -> str | None:
+    """Which cover button (prev / playpause / next, left to right) is under the
+    cursor, or None when the cursor is outside the cover `rect` = (x, y, side)."""
+    x, y, n = rect
+    if n <= 0 or not (x <= px < x + n and y <= py < y + n):
+        return None
+    return MEDIA_COMMANDS[min(2, (px - x) * 3 // n)]
 
 
 def hotkey_loop(q: queue.Queue, failed: list):
@@ -363,6 +397,12 @@ NO_BORDER = 0xFFFFFFFE             # DWMWA_COLOR_NONE
 DWMWA_CORNER, DWMWA_BORDER = 33, 34
 ROUND, ROUND_SMALL = 2, 3          # DWMWCP_ROUND (~8 px), DWMWCP_ROUNDSMALL (~4 px)
 ART_PER_FONT = 3.6                 # cover side = font size x this (20 pt -> 72 px)
+# playback buttons shown over the cover on hover: a dark veil with white icons
+CTRL_BG, CTRL_FG, CTRL_FG_HOT, CTRL_HOT_BG = "#000000", "#D1D1D6", "#FFFFFF", "#48484A"
+CTRL_ALPHA = 0.78
+# icon font glyphs: Windows 11 filled icons, else the Windows 10 outline ones
+ICON_FONTS = {"Segoe Fluent Icons": {"prev": "", "play": "", "pause": "", "next": ""},
+              "Segoe MDL2 Assets": {"prev": "", "play": "", "pause": "", "next": ""}}
 
 
 def load_settings() -> dict:
@@ -397,7 +437,8 @@ def round_corners(hwnd, corner: int, border: int):
 class Hud:
     """A translucent lyrics card (always click-through), an opaque cover window
     on its left, and two small grips (not click-through): top-right moves the
-    card, bottom-right resizes it."""
+    card, bottom-right resizes it. While the mouse is over the cover, a button
+    window (prev / play-pause / next) covers it; only then is that spot clickable."""
 
     def __init__(self, st: State, settings: dict, ctl: FeedCtl | None = None):
         import tkinter as tk
@@ -413,6 +454,8 @@ class Hud:
         self.rs = None
         self.height = 1
         self.shown_art = None
+        self.art_rect = (0, 0, 0)          # cover position on screen: x, y, side
+        self.ctrl_shown, self.ctrl_drawn = False, None
 
         root = self.root = tk.Tk()
         root.title("Lyrics HUD")
@@ -444,6 +487,17 @@ class Hud:
         self.art_lbl = tk.Label(self.art_win, bg=ART_BG, fg=GRIP_DOT, bd=0, compound="center")
         self.art_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
+        # playback buttons: a window over the cover, shown only while hovered
+        import tkinter.font as tkfont
+        fams = set(tkfont.families(root))
+        self.icon_font = next((f for f in ICON_FONTS if f in fams), None)
+        self.ctrl_win = tk.Toplevel(root)
+        self.ctrl_win.overrideredirect(True)
+        self.ctrl_win.configure(bg=CTRL_BG)
+        self.ctrl_cv = tk.Canvas(self.ctrl_win, bg=CTRL_BG, highlightthickness=0, bd=0, cursor="hand2")
+        self.ctrl_cv.pack(fill="both", expand=True)
+        self.ctrl_cv.bind("<ButtonRelease-1>", self.on_ctrl_click)
+
         self.move_grip = self.make_grip(self.draw_move_icon, "fleur")
         self.size_grip = self.make_grip(self.draw_size_icon, "size_nw_se")
         mc, rc = self.move_grip[1], self.size_grip[1]
@@ -462,13 +516,15 @@ class Hud:
         for c in (mc, rc):
             c.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
 
-        for w in (root, self.art_win, self.move_grip[0], self.size_grip[0]):
+        for w in (root, self.art_win, self.ctrl_win, self.move_grip[0], self.size_grip[0]):
             w.update_idletasks()
         self.hwnd = user32.GetParent(root.winfo_id())
         self.art_hwnd = user32.GetParent(self.art_win.winfo_id())
+        self.ctrl_hwnd = user32.GetParent(self.ctrl_win.winfo_id())
         self.grip_hwnds = [user32.GetParent(g[0].winfo_id()) for g in (self.move_grip, self.size_grip)]
         round_corners(self.hwnd, ROUND, CARD_BORDER)
         round_corners(self.art_hwnd, ROUND_SMALL, NO_BORDER)
+        round_corners(self.ctrl_hwnd, ROUND_SMALL, NO_BORDER)
         for h in self.grip_hwnds:
             round_corners(h, ROUND_SMALL, NO_BORDER)
 
@@ -506,6 +562,25 @@ class Hud:
             c.create_line(n * k, n * 0.82, n * 0.82, n * k, fill=GRIP_DOT, width=w,
                           capstyle="round", tags="icon")
 
+    def draw_controls(self, playing: bool, hot: str | None):
+        c, n = self.ctrl_cv, self.art_px
+        c.delete("all")
+        glyphs = ICON_FONTS.get(self.icon_font)
+        for i, cmd in enumerate(MEDIA_COMMANDS):
+            cx, cy = n * (2 * i + 1) / 6, n / 2
+            if cmd == hot:  # soft circle behind the button under the mouse
+                r = n * 0.155
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=CTRL_HOT_BG, outline="")
+            col = CTRL_FG_HOT if cmd == hot else CTRL_FG
+            name = ("pause" if playing else "play") if cmd == "playpause" else cmd
+            big = cmd == "playpause"
+            if glyphs:
+                px = max(8, int(n * (0.2 if big else 0.15)))
+                c.create_text(cx, cy, text=glyphs[name], fill=col, font=(self.icon_font, -px))
+            else:  # no icon font: plain text arrows
+                c.create_text(cx, cy, text={"prev": "◀◀", "next": "▶▶", "play": "▶", "pause": "❚❚"}[name],
+                              fill=col, font=(FONT, -max(8, int(n * 0.14))))
+
     # --- layout / style
     def relayout(self):
         """Apply width + font size: fonts, cover size, text wrap width."""
@@ -523,7 +598,9 @@ class Hud:
         self.blank = self.tk.PhotoImage(width=self.art_px, height=self.art_px)
         self.blank.put(ART_BG, to=(0, 0, self.art_px, self.art_px))
         self.art_lbl.configure(font=(FONT, max(10, int(f * 1.1))))
+        self.ctrl_cv.configure(width=self.art_px, height=self.art_px)
         self.shown_art = None
+        self.ctrl_drawn = None
         self.last_render = None
 
     @property
@@ -540,7 +617,16 @@ class Hud:
         for (g, _), h in zip((self.move_grip, self.size_grip), self.grip_hwnds):
             g.attributes("-alpha", 0.95 if show else 0.0)
             set_exstyle(h, not show)
+        if self.hidden:
+            self.ctrl_shown = False
+        self.style_controls()
         self.last_render = None
+
+    def style_controls(self):
+        """Button window: visible + clickable while hovered, else invisible + click-through."""
+        on = self.ctrl_shown and not self.hidden
+        self.ctrl_win.attributes("-alpha", CTRL_ALPHA if on else 0.0)
+        set_exstyle(self.ctrl_hwnd, not on)
 
     def place_children(self):
         # Computed from the size we set ourselves: right after a resize Tk's
@@ -549,13 +635,15 @@ class Hud:
         h = self.height
         ax, ay = self.x + self.pad, self.y + max(self.pad, (h - self.art_px) // 2)
         self.art_win.geometry(f"{self.art_px}x{self.art_px}+{ax}+{ay}")
+        self.ctrl_win.geometry(f"{self.art_px}x{self.art_px}+{ax}+{ay}")
+        self.art_rect = (ax, ay, self.art_px)
         inset = int(6 * self.scale)
         gx = self.x + self.width - self.grip_px - inset
         self.move_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + inset}")
         self.size_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + h - self.grip_px - inset}")
 
     def raise_all(self):
-        for h in [self.hwnd, self.art_hwnd] + self.grip_hwnds:  # later = on top
+        for h in [self.hwnd, self.art_hwnd, self.ctrl_hwnd] + self.grip_hwnds:  # later = on top
             user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS)
 
     def save(self):
@@ -596,6 +684,35 @@ class Hud:
             self.auto_hidden = auto
             self.apply_style()
 
+    def media(self, cmd: str):
+        """Send prev / playpause / next to the player the HUD is following."""
+        with self.st.lock:
+            app = self.st.app
+        if not (self.ctl and self.ctl.send(cmd, app)):
+            self.flash("沒有可以控制的播放器")
+
+    def on_ctrl_click(self, e):
+        n = self.art_px
+        self.media(MEDIA_COMMANDS[max(0, min(2, e.x * 3 // max(1, n)))])
+
+    def update_controls(self):
+        """Show the buttons while the mouse is over the cover (not while resizing)."""
+        pt = wt.POINT()
+        hot = None
+        if not self.hidden and not self.rs and user32.GetCursorPos(ctypes.byref(pt)):
+            hot = control_at(pt.x, pt.y, self.art_rect)
+        on = hot is not None
+        if on != self.ctrl_shown:
+            self.ctrl_shown = on
+            self.style_controls()
+        if on:
+            with self.st.lock:
+                playing = self.st.play.playing
+            want = (playing, hot, self.art_px)
+            if want != self.ctrl_drawn:
+                self.draw_controls(playing, hot)
+                self.ctrl_drawn = want
+
     def quit(self):
         self.save()
         self.root.destroy()
@@ -634,6 +751,8 @@ class Hud:
         elif k == "quit":
             self.quit()
             return False
+        elif k in MEDIA_COMMANDS:
+            self.media(k)
         elif k in ("earlier", "later"):
             self.s["offset"] = round(self.s["offset"] + (0.25 if k == "earlier" else -0.25), 2)
             self.flash(f"歌詞時間調整 {self.s['offset']:+.2f} 秒")
@@ -717,6 +836,7 @@ class Hud:
             self.root.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
             self.place_children()
             self.last_render = r
+        self.update_controls()
         now = time.monotonic()
         if now >= self.next_topmost:  # games sometimes push themselves on top
             self.raise_all()
