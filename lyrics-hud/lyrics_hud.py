@@ -396,6 +396,7 @@ class Hud:
         self.last_render, self.next_topmost = None, 0.0
         self.drag = (0, 0)
         self.rs = None
+        self.height = 1
         self.shown_art = None
 
         root = self.root = tk.Tk()
@@ -522,11 +523,13 @@ class Hud:
         self.last_render = None
 
     def place_children(self):
-        self.root.update_idletasks()
-        ax, ay = self.art_slot.winfo_rootx(), self.art_slot.winfo_rooty()
+        # Computed from the size we set ourselves: right after a resize Tk's
+        # winfo_* still report the old geometry, which pushed the cover outside
+        # the card when it shrank (e.g. a one-character "♪" interlude line).
+        h = self.height
+        ax, ay = self.x + self.pad, self.y + max(self.pad, (h - self.art_px) // 2)
         self.art_win.geometry(f"{self.art_px}x{self.art_px}+{ax}+{ay}")
         inset = int(6 * self.scale)
-        h = self.root.winfo_height()
         gx = self.x + self.width - self.grip_px - inset
         self.move_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + inset}")
         self.size_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + h - self.grip_px - inset}")
@@ -576,8 +579,7 @@ class Hud:
         self.place_children()
 
     def on_rpress(self, e):
-        self.rs = (e.x_root, e.y_root, self.s["width"], self.s["font_size"],
-                   max(1, self.root.winfo_height()))
+        self.rs = (e.x_root, e.y_root, self.s["width"], self.s["font_size"], max(1, self.height))
 
     def on_rdrag(self, e):
         if not self.rs:
@@ -679,7 +681,9 @@ class Hud:
                                fg=FG_DIM if is_msg else FG)
             self.nxt.configure(text=nxt)
             self.root.update_idletasks()
-            self.root.geometry(f"{self.width}x{self.root.winfo_reqheight()}+{self.x}+{self.y}")
+            # never shorter than the cover plus its margins
+            self.height = max(self.root.winfo_reqheight(), self.art_px + 2 * self.pad)
+            self.root.geometry(f"{self.width}x{self.height}+{self.x}+{self.y}")
             self.place_children()
             self.last_render = r
         now = time.monotonic()
@@ -692,7 +696,8 @@ class Hud:
 def main():
     logging.basicConfig(filename=LOG_PATH, level=logging.WARNING,
                         format="%(asctime)s %(levelname)s %(message)s")
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\lyrics-hud-single-instance")
+    name = "Local\\lyrics-hud-" + ("test" if FEED_OVERRIDE else "single-instance")
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, name)
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return
     try:

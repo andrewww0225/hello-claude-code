@@ -12,7 +12,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DURATION = 40
-LRC = "\n".join(f"[00:{i * 3:02d}.00]測試歌詞第 {i + 1} 行 — 這是一段用來檢查換行與字型的句子"
+LRC = "\n".join(f"[00:{i * 3:02d}.00]" + ("" if i % 4 == 3 else  # every 4th line: interlude
+                                          f"測試歌詞第 {i + 1} 行 — 這是一段用來檢查換行與字型的句子")
                 for i in range(13))
 
 
@@ -32,6 +33,7 @@ class Lrclib(BaseHTTPRequestHandler):
 
 
 def feed():
+    sys.stdout.reconfigure(encoding="utf-8")  # the HUD reads the feed as UTF-8
     start = time.time()
     while True:
         # snapshot taken once per loop of the song, like Windows does on track start
