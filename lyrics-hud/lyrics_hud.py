@@ -1,0 +1,717 @@
+"""Lyrics HUD - a small floating, click-through synced-lyrics window.
+Python standard library only.
+
+Song + playback position come from Windows' media controls (the media flyout
+you see when pressing a volume key), read by smtc_feed.ps1. Works with Pear
+Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
+Lyrics come from LRCLIB (https://lrclib.net).
+
+Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
+Global hotkeys:
+  Ctrl+Alt+L  show / hide the drag grip
+  Ctrl+Alt+H  hide / show
+  Ctrl+Alt+]  lyrics 0.25 s earlier      Ctrl+Alt+[  lyrics 0.25 s later
+  Ctrl+Alt+=  bigger text                Ctrl+Alt+-  smaller text
+  Ctrl+Alt+Q  quit
+"""
+from __future__ import annotations
+
+import bisect
+import ctypes
+import ctypes.wintypes as wt
+import difflib
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+LRCLIB = os.environ.get("LYRICS_HUD_LRCLIB", "https://lrclib.net")
+USER_AGENT = "lyrics-hud/1.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+FEED_SCRIPT = os.path.join(HERE, "smtc_feed.ps1")
+FEED_OVERRIDE = os.environ.get("LYRICS_HUD_FEED")  # test only: a .py that prints fake sessions
+SETTINGS_PATH = os.environ.get("LYRICS_HUD_SETTINGS", os.path.join(HERE, "settings.json"))
+LOG_PATH = os.path.join(HERE, "lyrics_hud.log")
+DEFAULTS = {"x": None, "y": 60, "width": 760, "alpha": 0.80, "offset": 0.0,
+            "font_size": 20, "show_grip": True}
+# App ids that are YouTube Music: Pear Desktop, and the YouTube Music web app in Edge.
+YTM_APP_HINTS = ("youtube-music", "cinhimbnkkaeohfgghhklpknlkffjgod")
+
+log = logging.getLogger("lyrics_hud")
+
+# ---------------------------------------------------------------- lyrics ---
+_TIME = re.compile(r"\[(\d+):(\d{1,2}(?:[.:]\d+)?)\]")
+_WORD_TIME = re.compile(r"<\d+:\d+(?:[.:]\d+)?>")
+_OFFSET = re.compile(r"^\[offset:\s*([+-]?\d+)\s*\]$", re.I)
+
+
+def parse_lrc(text: str) -> list[tuple[float, str]]:
+    """LRC text -> sorted [(seconds, line)]. Handles multiple stamps per line,
+    [offset:ms] and enhanced <mm:ss.xx> word stamps."""
+    out: list[tuple[float, str]] = []
+    shift = 0.0
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        m = _OFFSET.match(s)
+        if m:
+            shift = int(m.group(1)) / 1000.0
+            continue
+        stamps = _TIME.findall(s)
+        if not stamps:
+            continue
+        words = _WORD_TIME.sub("", _TIME.sub("", s)).strip()
+        for mm, ss in stamps:
+            out.append((int(mm) * 60 + float(ss.replace(":", ".")), words))
+    out.sort(key=lambda p: p[0])
+    return [(t - shift, w) for t, w in out]
+
+
+def line_index(times: list[float], pos: float) -> int:
+    """Index of the line showing at `pos` seconds, -1 before the first line."""
+    return bisect.bisect_right(times, pos) - 1
+
+
+def _split_artists(s: str) -> list[str]:
+    parts = re.split(r"\s*(?:&|,|、|/|\bfeat\.?|\bft\.?|\bx\b|和)\s*", (s or "").lower())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def artist_similarity(a: str, b: str) -> float:
+    pa, pb = _split_artists(a), _split_artists(b)
+    if not pa or not pb:
+        return 0.0
+    return max(difflib.SequenceMatcher(None, x, y).ratio() for x in pa for y in pb)
+
+
+SYNC_TOLERANCE = 4.0  # seconds of track-length difference still OK for synced lyrics
+
+
+def pick_best(results, artist: str, duration: float, need_artist: bool = False):
+    """Choose the best LRCLIB result. Returns (kind, record) or (None, None).
+    kind: 'synced' | 'instrumental' | 'plain'."""
+    rank = {"synced": 0, "instrumental": 1, "plain": 2}
+    best, best_key = (None, None), None
+    for r in results or []:
+        sim = artist_similarity(artist, r.get("artistName", ""))
+        if need_artist and sim < 0.5:
+            continue
+        dd = abs((r.get("duration") or 0) - duration) if duration else 0.0
+        if r.get("syncedLyrics") and dd <= SYNC_TOLERANCE:
+            kind = "synced"
+        elif r.get("instrumental"):
+            kind = "instrumental"
+        elif r.get("plainLyrics") or r.get("syncedLyrics"):
+            kind = "plain"  # no timing, or timing from a different-length version
+        else:
+            continue
+        key = (rank[kind], dd, -sim)
+        if best_key is None or key < best_key:
+            best, best_key = (kind, r), key
+    return best
+
+
+def http_json(url, *, timeout=8.0):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+    return json.loads(body) if body else None
+
+
+def lrclib_search(params: dict):
+    return http_json(f"{LRCLIB}/api/search?{urllib.parse.urlencode(params)}") or []
+
+
+def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
+                search=lrclib_search) -> dict:
+    """Returns {'kind': synced|plain|instrumental|none, 'lines': [...], 'source': str}."""
+    strict = [{"track_name": title, "artist_name": artist}]
+    loose = [{"q": f"{title} {artist}"}, {"q": title}]
+    if alt_title and alt_title != title:
+        strict.append({"track_name": alt_title, "artist_name": artist})
+        loose.append({"q": alt_title})
+    fallback = (None, None)
+    for params, need_artist in [(p, False) for p in strict] + [(p, True) for p in loose]:
+        try:
+            kind, rec = pick_best(search(params), artist, duration, need_artist)
+        except Exception as e:  # one failed query should not stop the others
+            log.warning("LRCLIB search %s failed: %s", params, e)
+            continue
+        if kind == "synced":
+            return {"kind": "synced", "lines": parse_lrc(rec["syncedLyrics"]),
+                    "source": f"LRCLIB #{rec.get('id')}"}
+        if kind and fallback[0] is None:
+            fallback = (kind, rec)
+    kind, rec = fallback
+    if kind is None:
+        return {"kind": "none", "lines": [], "source": ""}
+    return {"kind": kind, "lines": [], "source": f"LRCLIB #{rec.get('id')}"}
+
+
+# ------------------------------------------------------- media sessions ---
+def is_ytm(session: dict) -> bool:
+    app = (session.get("app") or "").lower()
+    return any(h in app for h in YTM_APP_HINTS)
+
+
+def pick_session(sessions: list) -> dict | None:
+    """Prefer a session that is playing, then YouTube Music over other apps."""
+    cands = [s for s in sessions or [] if s.get("title")]
+    if not cands:
+        return None
+    return max(cands, key=lambda s: (s.get("status") == "Playing", is_ytm(s)))
+
+
+class Playback:
+    """Position snapshot from Windows: `pos` seconds as of wall-clock `updated`."""
+
+    def __init__(self, pos=0.0, updated=0.0, playing=False, end=0.0):
+        self.pos, self.updated, self.playing, self.end = pos, updated, playing, end
+
+    def now(self, wall=None) -> float:
+        if not self.playing:
+            return self.pos
+        wall = time.time() if wall is None else wall
+        p = self.pos + max(0.0, wall - self.updated)
+        return min(p, self.end) if self.end > 0 else p
+
+
+VALID_TIME = 1e9  # LastUpdatedTime before 2001 means "not set"
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key = None
+        self.title = self.artist = ""
+        self.status = "讀取媒體資訊中…"
+        self.lyrics = {"kind": "loading", "lines": [], "source": ""}
+        self.times: list[float] = []
+        self.play = Playback()
+        self.raw = None
+        self.cache: dict[tuple, dict] = {}
+        self.art: dict[tuple, tuple] = {}  # song key -> (base64 PNG cover, size px)
+
+    def store_art(self, sessions: list):
+        with self.lock:
+            for s in sessions:
+                if s.get("art"):
+                    k = ((s.get("title") or "").strip(), (s.get("artist") or "").strip())
+                    self.art[k] = (s["art"], int(s.get("artSize") or 0))
+
+    def set_status(self, msg):
+        with self.lock:
+            self.status = msg
+
+    def set_lyrics(self, key, res):
+        with self.lock:
+            self.cache[key] = res
+            if key == self.key:
+                self.lyrics = res
+                self.times = [t for t, _ in res["lines"]]
+
+    def feed(self, s: dict, wall=None) -> bool:
+        """Update from one media session. Returns True if lyrics must be fetched."""
+        wall = time.time() if wall is None else wall
+        key = ((s.get("title") or "").strip(), (s.get("artist") or "").strip())
+        with self.lock:
+            self.status = None
+            changed = key != self.key
+            if changed:
+                self.key, (self.title, self.artist) = key, key
+                res = self.cache.get(key, {"kind": "loading", "lines": [], "source": ""})
+                self.lyrics, self.times = res, [t for t, _ in res["lines"]]
+                self.raw = None
+            raw = (s.get("pos"), s.get("status"), s.get("updated"))
+            if raw != self.raw:
+                upd = float(s.get("updated") or 0)
+                if upd < VALID_TIME:
+                    upd = wall
+                self.play = Playback(float(s.get("pos") or 0), upd,
+                                     s.get("status") == "Playing", float(s.get("end") or 0))
+                self.raw = raw
+            return changed and key not in self.cache
+
+
+def fetch_lyrics(st: State, s: dict):
+    key = ((s.get("title") or "").strip(), (s.get("artist") or "").strip())
+    try:
+        res = find_lyrics(key[0], key[1], float(s.get("end") or 0))
+    except Exception as e:
+        log.exception("lyrics lookup failed")
+        res = {"kind": "error", "lines": [], "source": str(e)}
+    st.set_lyrics(key, res)
+
+
+def feed_command(art_px: int) -> list[str]:
+    if FEED_OVERRIDE:
+        return [sys.executable, FEED_OVERRIDE]
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", FEED_SCRIPT, "-ArtSize", str(art_px)]
+
+
+class FeedCtl:
+    """Lets the UI restart the media feed, e.g. to get covers at a new size."""
+
+    def __init__(self, art_px: int):
+        self.art_px, self.proc, self.restarting = art_px, None, False
+
+    def restart(self, art_px: int):
+        if art_px == self.art_px:
+            return
+        self.art_px, self.restarting = art_px, True
+        p = self.proc
+        if p is not None and p.poll() is None:
+            p.kill()
+
+
+def feed_loop(st: State, stop: threading.Event, ctl: FeedCtl):
+    while not stop.is_set():
+        try:
+            proc = subprocess.Popen(feed_command(ctl.art_px), stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, creationflags=0x08000000)  # no window
+        except OSError:
+            log.exception("could not start media feed")
+            st.set_status("無法讀取 Windows 媒體資訊")
+            stop.wait(5)
+            continue
+        ctl.proc = proc
+        for raw in proc.stdout:
+            if stop.is_set():
+                break
+            try:
+                sessions = json.loads(raw.decode("utf-8-sig"))
+            except ValueError:
+                continue
+            sessions = sessions if isinstance(sessions, list) else [sessions]
+            st.store_art(sessions)
+            s = pick_session(sessions)
+            if s is None:
+                st.set_status("沒有正在播放的歌曲")
+                continue
+            if st.feed(s):
+                threading.Thread(target=fetch_lyrics, args=(st, dict(s)), daemon=True).start()
+        if proc.poll() is None:
+            proc.kill()
+        if ctl.restarting:  # asked for by the UI: restart at once, no error message
+            ctl.restarting = False
+            continue
+        if not stop.is_set():
+            st.set_status("媒體資訊中斷，重新連接中…")
+            stop.wait(2)
+
+
+# ----------------------------------------------------------------- win32 ---
+user32 = ctypes.windll.user32
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetParent.restype = wt.HWND
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowLongW.restype = ctypes.c_long
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_LAYERED = 0x20, 0x80, 0x80000
+WS_EX_NOACTIVATE = 0x08000000
+HWND_TOPMOST = wt.HWND(-1)
+SWP_FLAGS = 0x1 | 0x2 | 0x10  # NOSIZE | NOMOVE | NOACTIVATE
+SWP_FRAMECHANGED = 0x20
+MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
+WM_HOTKEY = 0x0312
+HOTKEYS = {1: (0x4C, "lock"), 2: (0x48, "hide"), 3: (0xDD, "earlier"),
+           4: (0xDB, "later"), 5: (0xBB, "bigger"), 6: (0xBD, "smaller"), 7: (0x51, "quit")}
+
+
+def hotkey_loop(q: queue.Queue, failed: list):
+    for hid, (vk, name) in HOTKEYS.items():
+        if not user32.RegisterHotKey(None, hid, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk):
+            failed.append(name)
+    msg = wt.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == WM_HOTKEY and msg.wParam in HOTKEYS:
+            q.put(HOTKEYS[msg.wParam][1])
+
+
+# -------------------------------------------------------------------- ui ---
+FONT = "Microsoft JhengHei UI"
+# Apple-style dark palette (system gray 6 card, secondary-label grays)
+BG, FG, FG_DIM, FG_HEAD = "#1C1C1E", "#FFFFFF", "#8E8E93", "#8E8E93"
+ART_BG, GRIP_BG, GRIP_DOT, GRIP_HOT = "#2C2C2E", "#2C2C2E", "#636366", "#E5E5EA"
+CARD_BORDER = 0x003C3A3A           # COLORREF (0x00BBGGRR) of #3A3A3C
+NO_BORDER = 0xFFFFFFFE             # DWMWA_COLOR_NONE
+DWMWA_CORNER, DWMWA_BORDER = 33, 34
+ROUND, ROUND_SMALL = 2, 3          # DWMWCP_ROUND (~8 px), DWMWCP_ROUNDSMALL (~4 px)
+ART_PER_FONT = 3.6                 # cover side = font size x this (20 pt -> 72 px)
+
+
+def load_settings() -> dict:
+    s = dict(DEFAULTS)
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            s.update({k: v for k, v in json.load(f).items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def set_exstyle(hwnd, clickthrough: bool):
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    ex = ex | WS_EX_TRANSPARENT if clickthrough else ex & ~WS_EX_TRANSPARENT
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS | SWP_FRAMECHANGED)
+
+
+def round_corners(hwnd, corner: int, border: int):
+    """Windows 11 anti-aliased rounded corners (ignored on Windows 10)."""
+    try:
+        dwm = ctypes.windll.dwmapi
+        for attr, val in ((DWMWA_CORNER, corner), (DWMWA_BORDER, border)):
+            v = ctypes.c_uint(val)
+            dwm.DwmSetWindowAttribute(wt.HWND(hwnd), attr, ctypes.byref(v), 4)
+    except OSError:
+        pass
+
+
+class Hud:
+    """A translucent lyrics card (always click-through), an opaque cover window
+    on its left, and two small grips (not click-through): top-right moves the
+    card, bottom-right resizes it."""
+
+    def __init__(self, st: State, settings: dict, ctl: FeedCtl | None = None):
+        import tkinter as tk
+        self.tk, self.st, self.s, self.ctl = tk, st, settings, ctl
+        self.keys: queue.Queue = queue.Queue()
+        self.failed_keys: list = []
+        self.hidden, self.toast, self.toast_until = False, "", 0.0
+        self.last_render, self.next_topmost = None, 0.0
+        self.drag = (0, 0)
+        self.rs = None
+        self.shown_art = None
+
+        root = self.root = tk.Tk()
+        root.title("Lyrics HUD")
+        root.overrideredirect(True)
+        root.configure(bg=BG)
+        root.attributes("-alpha", settings["alpha"])
+        sc = self.scale = root.winfo_fpixels("1i") / 96.0
+        self.pad, self.gap = int(16 * sc), int(14 * sc)
+        self.grip_px = int(20 * sc)
+
+        # left: empty slot the opaque cover window sits on top of
+        self.art_slot = tk.Frame(root, bg=BG, width=1, height=1)
+        self.art_slot.grid(row=0, column=0, rowspan=3, padx=(self.pad, self.gap), pady=self.pad)
+        # right: title, current line, next line
+        self.head = tk.Label(root, bg=BG, fg=FG_HEAD, anchor="w", justify="left")
+        self.cur = tk.Label(root, bg=BG, fg=FG, anchor="w", justify="left")
+        self.nxt = tk.Label(root, bg=BG, fg=FG_DIM, anchor="w", justify="left")
+        right = (0, self.pad + self.grip_px)
+        self.head.grid(row=0, column=1, sticky="sw", padx=right, pady=(self.pad, 0))
+        self.cur.grid(row=1, column=1, sticky="w", padx=right, pady=(int(2 * sc), int(2 * sc)))
+        self.nxt.grid(row=2, column=1, sticky="nw", padx=right, pady=(0, self.pad))
+        root.grid_columnconfigure(1, weight=1)
+        root.grid_rowconfigure((0, 2), weight=1)
+
+        # cover: its own fully opaque window, so only the card is see-through
+        self.art_win = tk.Toplevel(root)
+        self.art_win.overrideredirect(True)
+        self.art_win.configure(bg=ART_BG)
+        self.art_lbl = tk.Label(self.art_win, bg=ART_BG, fg=GRIP_DOT, bd=0, compound="center")
+        self.art_lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.move_grip = self.make_grip(self.draw_move_icon, "fleur")
+        self.size_grip = self.make_grip(self.draw_size_icon, "size_nw_se")
+        mc, rc = self.move_grip[1], self.size_grip[1]
+        mc.bind("<ButtonPress-1>", self.on_press)
+        mc.bind("<B1-Motion>", self.on_drag)
+        mc.bind("<ButtonRelease-1>", lambda e: self.save())
+        rc.bind("<ButtonPress-1>", self.on_rpress)
+        rc.bind("<B1-Motion>", self.on_rdrag)
+        rc.bind("<ButtonRelease-1>", self.on_rrelease)
+
+        self.menu = tk.Menu(root, tearoff=0)
+        self.menu.add_command(label="隱藏把手（Ctrl+Alt+L 叫回來）", command=self.toggle_grip)
+        self.menu.add_command(label="隱藏歌詞（Ctrl+Alt+H）", command=self.toggle_hide)
+        self.menu.add_separator()
+        self.menu.add_command(label="結束（Ctrl+Alt+Q）", command=self.quit)
+        for c in (mc, rc):
+            c.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
+
+        for w in (root, self.art_win, self.move_grip[0], self.size_grip[0]):
+            w.update_idletasks()
+        self.hwnd = user32.GetParent(root.winfo_id())
+        self.art_hwnd = user32.GetParent(self.art_win.winfo_id())
+        self.grip_hwnds = [user32.GetParent(g[0].winfo_id()) for g in (self.move_grip, self.size_grip)]
+        round_corners(self.hwnd, ROUND, CARD_BORDER)
+        round_corners(self.art_hwnd, ROUND_SMALL, NO_BORDER)
+        for h in self.grip_hwnds:
+            round_corners(h, ROUND_SMALL, NO_BORDER)
+
+        x = settings["x"]
+        if x is None:
+            x = (root.winfo_screenwidth() - int(settings["width"] * sc)) // 2
+        self.x, self.y = int(x), int(settings["y"])
+        self.relayout()
+        self.apply_style()
+        threading.Thread(target=hotkey_loop, args=(self.keys, self.failed_keys), daemon=True).start()
+        root.after(50, self.tick)
+
+    # --- building blocks
+    def make_grip(self, draw, cursor):
+        g = self.tk.Toplevel(self.root)
+        g.overrideredirect(True)
+        c = self.tk.Canvas(g, width=self.grip_px, height=self.grip_px, bg=GRIP_BG,
+                           highlightthickness=0, cursor=cursor)
+        c.pack()
+        draw(c)
+        c.bind("<Enter>", lambda e: c.itemconfigure("icon", fill=GRIP_HOT))
+        c.bind("<Leave>", lambda e: c.itemconfigure("icon", fill=GRIP_DOT))
+        return g, c
+
+    def draw_move_icon(self, c):  # 2 x 3 dots
+        r, step = max(1.4, 1.5 * self.scale), self.grip_px / 4
+        for i in range(3):
+            for j in range(2):
+                cx, cy = step * (1.5 + j), step * (1 + i)
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=GRIP_DOT, outline="", tags="icon")
+
+    def draw_size_icon(self, c):  # three diagonal strokes, like a resize corner
+        n, w = self.grip_px, max(1, round(1.3 * self.scale))
+        for k in (0.30, 0.52, 0.74):
+            c.create_line(n * k, n * 0.82, n * 0.82, n * k, fill=GRIP_DOT, width=w,
+                          capstyle="round", tags="icon")
+
+    # --- layout / style
+    def relayout(self):
+        """Apply width + font size: fonts, cover size, text wrap width."""
+        sc, f = self.scale, self.s["font_size"]
+        self.width = int(self.s["width"] * sc)
+        self.art_px = int(f * ART_PER_FONT * sc)
+        self.font_cur = (FONT, f, "bold")
+        self.font_msg = (FONT, max(10, int(f * 0.6)))
+        self.head.configure(font=(FONT, max(9, int(f * 0.48))))
+        self.nxt.configure(font=(FONT, max(9, int(f * 0.65))))
+        wrap = self.width - self.art_px - 2 * self.pad - self.gap - self.grip_px
+        self.cur.configure(wraplength=max(80, wrap))
+        self.nxt.configure(wraplength=max(80, wrap))
+        self.art_slot.configure(width=self.art_px, height=self.art_px)
+        self.blank = self.tk.PhotoImage(width=self.art_px, height=self.art_px)
+        self.blank.put(ART_BG, to=(0, 0, self.art_px, self.art_px))
+        self.art_lbl.configure(font=(FONT, max(10, int(f * 1.1))))
+        self.shown_art = None
+        self.last_render = None
+
+    def apply_style(self):
+        # Tk's "-alpha" rewrites the extended style, so set it before set_exstyle
+        self.art_win.attributes("-alpha", 0.0 if self.hidden else 1.0)
+        set_exstyle(self.hwnd, True)     # card: clicks always go through to the game
+        set_exstyle(self.art_hwnd, True)
+        show = self.s["show_grip"] and not self.hidden
+        for (g, _), h in zip((self.move_grip, self.size_grip), self.grip_hwnds):
+            g.attributes("-alpha", 0.95 if show else 0.0)
+            set_exstyle(h, not show)
+        self.last_render = None
+
+    def place_children(self):
+        self.root.update_idletasks()
+        ax, ay = self.art_slot.winfo_rootx(), self.art_slot.winfo_rooty()
+        self.art_win.geometry(f"{self.art_px}x{self.art_px}+{ax}+{ay}")
+        inset = int(6 * self.scale)
+        h = self.root.winfo_height()
+        gx = self.x + self.width - self.grip_px - inset
+        self.move_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + inset}")
+        self.size_grip[0].geometry(f"{self.grip_px}x{self.grip_px}+{gx}+{self.y + h - self.grip_px - inset}")
+
+    def raise_all(self):
+        for h in [self.hwnd, self.art_hwnd] + self.grip_hwnds:  # later = on top
+            user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS)
+
+    def save(self):
+        self.s["x"], self.s["y"] = self.x, self.y
+        try:
+            with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.s, f, ensure_ascii=False, indent=2)
+        except OSError:
+            log.exception("could not save settings")
+
+    def flash(self, text):
+        self.toast, self.toast_until = text, time.monotonic() + 1.8
+
+    def size_changed(self):
+        self.relayout()
+        if self.ctl is not None:
+            self.ctl.restart(self.art_px)  # fetch covers again at the new size
+
+    # --- actions
+    def toggle_grip(self):
+        self.s["show_grip"] = not self.s["show_grip"]
+        self.apply_style()
+        self.flash("已顯示把手" if self.s["show_grip"] else "已隱藏把手（Ctrl+Alt+L 叫回來）")
+        self.save()
+
+    def toggle_hide(self):
+        self.hidden = not self.hidden
+        self.root.attributes("-alpha", 0.0 if self.hidden else self.s["alpha"])
+        self.apply_style()  # after "-alpha", which resets click-through
+
+    def quit(self):
+        self.save()
+        self.root.destroy()
+
+    def on_press(self, e):
+        self.drag = (e.x_root - self.x, e.y_root - self.y)
+
+    def on_drag(self, e):
+        self.x, self.y = e.x_root - self.drag[0], e.y_root - self.drag[1]
+        self.root.geometry(f"+{self.x}+{self.y}")
+        self.place_children()
+
+    def on_rpress(self, e):
+        self.rs = (e.x_root, e.y_root, self.s["width"], self.s["font_size"],
+                   max(1, self.root.winfo_height()))
+
+    def on_rdrag(self, e):
+        if not self.rs:
+            return
+        x0, y0, w0, f0, h0 = self.rs
+        w = int(max(380, min(1800, w0 + (e.x_root - x0) / self.scale)))
+        f = int(max(12, min(48, round(f0 * (h0 + e.y_root - y0) / h0))))  # taller = bigger text
+        if (w, f) != (self.s["width"], self.s["font_size"]):
+            self.s["width"], self.s["font_size"] = w, f
+            self.relayout()
+
+    def on_rrelease(self, e):
+        self.rs = None
+        self.size_changed()
+        self.save()
+
+    def handle_key(self, k):
+        if k == "lock":
+            self.toggle_grip()
+        elif k == "hide":
+            self.toggle_hide()
+        elif k == "quit":
+            self.quit()
+            return False
+        elif k in ("earlier", "later"):
+            self.s["offset"] = round(self.s["offset"] + (0.25 if k == "earlier" else -0.25), 2)
+            self.flash(f"歌詞時間調整 {self.s['offset']:+.2f} 秒")
+            self.save()
+        elif k in ("bigger", "smaller"):
+            self.s["font_size"] = max(12, min(48, self.s["font_size"] + (2 if k == "bigger" else -2)))
+            self.size_changed()
+            self.flash(f"字體大小 {self.s['font_size']}")
+            self.save()
+        return True
+
+    # --- render loop
+    def texts(self):
+        st = self.st
+        with st.lock:
+            title, artist, status = st.title, st.artist, st.status
+            lyr, times = st.lyrics, st.times
+            pos, playing = st.play.now(), st.play.playing
+        if time.monotonic() < self.toast_until:
+            head = self.toast
+        elif self.failed_keys:
+            head = "部分快捷鍵被其他程式占用：" + "、".join(self.failed_keys)
+        elif title:
+            head = f"{title} · {artist}" + ("" if playing else "　⏸")
+        else:
+            head = "Lyrics HUD"
+        if status:
+            return head, status, "", True
+        kind = lyr["kind"]
+        if kind == "synced":
+            lines = lyr["lines"]
+            i = line_index(times, pos + self.s["offset"])
+            cur = (lines[i][1] or "♪") if i >= 0 else "♪"
+            nxt = lines[i + 1][1] if i + 1 < len(lines) else ""
+            return head, cur, nxt, False
+        msg = {"loading": "找歌詞中…", "plain": "這首只找到純文字歌詞，沒有時間軸",
+               "instrumental": "（純音樂）", "none": "找不到這首歌的歌詞",
+               "error": "查歌詞時發生錯誤（網路？）"}.get(kind, "")
+        return head, msg, "", True
+
+    def update_art(self):
+        with self.st.lock:
+            key = self.st.key
+            art = self.st.art.get(key) if key else None
+        # include the image itself: the cover can change while the song stays the same
+        want = (key, art[1], hash(art[0])) if art else (key, None, None)
+        if want == self.shown_art:
+            return
+        img = None
+        if art:
+            try:
+                img = self.tk.PhotoImage(data=art[0])
+            except self.tk.TclError:
+                log.warning("cover art could not be decoded")
+        if img is not None:
+            self.art_img = img  # keep a reference or Tk drops the image
+            self.art_lbl.configure(image=img, text="")
+        else:
+            self.art_lbl.configure(image=self.blank, text="♪")
+        self.shown_art = want
+
+    def tick(self):
+        try:
+            while True:
+                if not self.handle_key(self.keys.get_nowait()):
+                    return
+        except queue.Empty:
+            pass
+        self.update_art()
+        r = self.texts()
+        if r != self.last_render:
+            head, cur, nxt, is_msg = r
+            self.head.configure(text=head)
+            self.cur.configure(text=cur, font=self.font_msg if is_msg else self.font_cur,
+                               fg=FG_DIM if is_msg else FG)
+            self.nxt.configure(text=nxt)
+            self.root.update_idletasks()
+            self.root.geometry(f"{self.width}x{self.root.winfo_reqheight()}+{self.x}+{self.y}")
+            self.place_children()
+            self.last_render = r
+        now = time.monotonic()
+        if now >= self.next_topmost:  # games sometimes push themselves on top
+            self.raise_all()
+            self.next_topmost = now + 2.0
+        self.root.after(50, self.tick)
+
+
+def main():
+    logging.basicConfig(filename=LOG_PATH, level=logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\lyrics-hud-single-instance")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    st, stop = State(), threading.Event()
+    ctl = FeedCtl(0)
+    hud = Hud(st, load_settings(), ctl)
+    ctl.art_px = hud.art_px
+    threading.Thread(target=feed_loop, args=(st, stop, ctl), daemon=True).start()
+    try:
+        hud.root.mainloop()
+    finally:
+        stop.set()
+        if ctl.proc is not None and ctl.proc.poll() is None:
+            ctl.proc.kill()
+        del mutex
+
+
+if __name__ == "__main__":
+    main()

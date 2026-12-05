@@ -1,0 +1,152 @@
+"""Unit tests on fake data (no network, no window). Run: py -m unittest -v"""
+import unittest
+
+import lyrics_hud as h
+
+
+class ParseLrc(unittest.TestCase):
+    def test_basic_multi_stamp_offset_and_word_stamps(self):
+        text = "[ar:x]\n[offset:+500]\n[00:05.00][00:20.50]副歌\n[00:01.2]第一行\n[00:10.00]<00:10.00>逐<00:10.50>字\n[00:12.00]\n"
+        got = h.parse_lrc(text)
+        self.assertEqual([w for _, w in got], ["第一行", "副歌", "逐字", "", "副歌"])
+        self.assertAlmostEqual(got[0][0], 0.7)   # 1.2 - 0.5 offset
+        self.assertAlmostEqual(got[-1][0], 20.0)
+
+    def test_empty(self):
+        self.assertEqual(h.parse_lrc(""), [])
+        self.assertEqual(h.parse_lrc("no stamps here"), [])
+
+
+class LineIndex(unittest.TestCase):
+    def test_positions(self):
+        times = [1.0, 5.0, 9.0]
+        self.assertEqual(h.line_index(times, 0.5), -1)
+        self.assertEqual(h.line_index(times, 1.0), 0)
+        self.assertEqual(h.line_index(times, 8.99), 1)
+        self.assertEqual(h.line_index(times, 100), 2)
+
+
+def rec(i, artist, dur, synced=True, plain=True, instrumental=False):
+    return {"id": i, "artistName": artist, "duration": dur, "instrumental": instrumental,
+            "syncedLyrics": "[00:01.00]a" if synced else None, "plainLyrics": "a" if plain else None}
+
+
+class PickBest(unittest.TestCase):
+    def test_prefers_synced_with_closest_duration(self):
+        kind, r = h.pick_best([rec(1, "YOASOBI", 250, synced=False), rec(2, "YOASOBI", 243),
+                               rec(3, "YOASOBI", 241)], "YOASOBI", 240)
+        self.assertEqual((kind, r["id"]), ("synced", 3))
+
+    def test_far_duration_is_only_plain(self):
+        kind, r = h.pick_best([rec(1, "A", 300)], "A", 240)
+        self.assertEqual(kind, "plain")
+
+    def test_artist_required_in_loose_search(self):
+        self.assertEqual(h.pick_best([rec(1, "Someone Else", 240)], "YOASOBI", 240, need_artist=True),
+                         (None, None))
+        kind, _ = h.pick_best([rec(1, "Ado & YOASOBI", 240)], "YOASOBI", 240, need_artist=True)
+        self.assertEqual(kind, "synced")
+
+    def test_instrumental(self):
+        kind, _ = h.pick_best([rec(1, "A", 240, synced=False, plain=False, instrumental=True)], "A", 240)
+        self.assertEqual(kind, "instrumental")
+
+
+class FindLyrics(unittest.TestCase):
+    def test_falls_through_to_loose_query(self):
+        calls = []
+
+        def fake(params):
+            calls.append(params)
+            return [rec(7, "Artist", 200)] if "q" in params else []
+
+        res = h.find_lyrics("Song", "Artist", 200, search=fake)
+        self.assertEqual(res["kind"], "synced")
+        self.assertEqual(res["source"], "LRCLIB #7")
+        self.assertEqual(calls[0], {"track_name": "Song", "artist_name": "Artist"})
+
+    def test_plain_fallback_and_none(self):
+        res = h.find_lyrics("S", "A", 200, search=lambda p: [rec(1, "A", 200, synced=False)])
+        self.assertEqual(res["kind"], "plain")
+        self.assertEqual(h.find_lyrics("S", "A", 200, search=lambda p: [])["kind"], "none")
+
+    def test_search_error_does_not_crash(self):
+        def boom(p):
+            raise OSError("offline")
+        self.assertEqual(h.find_lyrics("S", "A", 200, search=boom)["kind"], "none")
+
+
+PEAR = "com.github.th-ch.youtube-music"
+
+
+def sess(app, title, status, pos=0.0, updated=2e9, end=200.0, artist="A"):
+    return {"app": app, "title": title, "artist": artist, "status": status,
+            "pos": pos, "updated": updated, "end": end}
+
+
+class PickSession(unittest.TestCase):
+    def test_playing_beats_paused_ytm(self):
+        got = h.pick_session([sess(PEAR, "song", "Paused"), sess("MSEdge", "video", "Playing")])
+        self.assertEqual(got["title"], "video")
+
+    def test_ytm_beats_other_when_same_status(self):
+        got = h.pick_session([sess("MSEdge", "video", "Paused"), sess(PEAR, "song", "Paused")])
+        self.assertEqual(got["title"], "song")
+
+    def test_empty_or_untitled(self):
+        self.assertIsNone(h.pick_session([]))
+        self.assertIsNone(h.pick_session([sess(PEAR, "", "Playing")]))
+
+
+class PlaybackAndState(unittest.TestCase):
+    def test_extrapolates_only_while_playing_and_clamps(self):
+        self.assertAlmostEqual(h.Playback(50, 1000.0, True, 200).now(1002.5), 52.5)
+        self.assertAlmostEqual(h.Playback(50, 1000.0, False, 200).now(1100.0), 50)
+        self.assertAlmostEqual(h.Playback(195, 1000.0, True, 200).now(1100.0), 200)
+
+    def test_state_song_change_seek_and_unset_time(self):
+        st = h.State()
+        self.assertTrue(st.feed(sess(PEAR, "s1", "Playing", pos=10, updated=1000.0), wall=1000.0))
+        self.assertAlmostEqual(st.play.now(1003.0), 13.0)
+        # same snapshot repeated: position keeps running from the original snapshot
+        self.assertFalse(st.feed(sess(PEAR, "s1", "Playing", pos=10, updated=1000.0), wall=1004.0))
+        self.assertAlmostEqual(st.play.now(1004.0), 14.0)
+        # seek -> new snapshot
+        st.feed(sess(PEAR, "s1", "Playing", pos=90, updated=1005.0), wall=1005.0)
+        self.assertAlmostEqual(st.play.now(1006.0), 91.0)
+        # Windows gave no valid timestamp -> use the time we received it
+        st.feed(sess(PEAR, "s1", "Playing", pos=30, updated=0), wall=1010.0)
+        self.assertAlmostEqual(st.play.now(1011.0), 31.0)
+        # new song, lyrics already cached -> no new fetch
+        st.set_lyrics(("s2", "A"), {"kind": "none", "lines": [], "source": ""})
+        self.assertFalse(st.feed(sess(PEAR, "s2", "Playing"), wall=1012.0))
+        self.assertEqual(st.lyrics["kind"], "none")
+
+    def test_cover_art_kept_for_every_session(self):
+        st = h.State()
+        paused = dict(sess(PEAR, "song", "Paused"), art="UE5H", artSize=72)
+        playing = sess("MSEdge", "video", "Playing")
+        st.store_art([paused, playing])            # art arrives once, even for the session not shown
+        st.feed(h.pick_session([paused, playing]))  # Edge video is the one displayed now
+        self.assertEqual(st.key, ("video", "A"))
+        self.assertEqual(st.art.get(("song", "A")), ("UE5H", 72))  # still there when the song resumes
+        self.assertIsNone(st.art.get(("video", "A")))
+
+
+class FeedCtlTest(unittest.TestCase):
+    def test_restart_only_when_size_changes(self):
+        class FakeProc:
+            killed = False
+            def poll(self): return None
+            def kill(self): self.killed = True
+        ctl = h.FeedCtl(72)
+        ctl.proc = FakeProc()
+        ctl.restart(72)
+        self.assertFalse(ctl.proc.killed)
+        ctl.restart(90)
+        self.assertTrue(ctl.proc.killed)
+        self.assertEqual((ctl.art_px, ctl.restarting), (90, True))
+
+
+if __name__ == "__main__":
+    unittest.main()
