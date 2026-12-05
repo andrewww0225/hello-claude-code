@@ -133,6 +133,20 @@ class PlaybackAndState(unittest.TestCase):
         self.assertIsNone(st.art.get(("video", "A")))
 
 
+class AutoHide(unittest.TestCase):
+    def test_rule(self):
+        self.assertFalse(h.should_show(None, 100.0, True, 10))   # nothing played since start
+        self.assertTrue(h.should_show(95.0, 100.0, True, 10))    # paused 5 s ago: still visible
+        self.assertFalse(h.should_show(85.0, 100.0, True, 10))   # paused 15 s ago: hidden
+        self.assertTrue(h.should_show(None, 100.0, False, 10))   # auto-hide off: always visible
+
+    def test_music_apps_only_filter_ignores_edge_video(self):
+        sessions = [sess("MSEdge", "video", "Playing"), sess(PEAR, "song", "Paused")]
+        picked = h.pick_session([x for x in sessions if h.is_ytm(x)])
+        self.assertEqual(picked["title"], "song")
+        self.assertIsNone(h.pick_session([x for x in [sessions[0]] if h.is_ytm(x)]))
+
+
 class FeedCtlTest(unittest.TestCase):
     def test_restart_only_when_size_changes(self):
         class FakeProc:

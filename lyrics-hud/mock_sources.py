@@ -38,8 +38,10 @@ def feed():
     while True:
         # snapshot taken once per loop of the song, like Windows does on track start
         loop_start = start + ((time.time() - start) // DURATION) * DURATION
+        # each 20 s: playing for 8 s, then paused for 12 s (to test auto-hide)
+        status = "Playing" if (time.time() - start) % 20 < 8 else "Paused"
         s = {"app": "com.github.th-ch.youtube-music", "title": "測試歌曲", "artist": "Mock Artist",
-             "album": "", "status": "Playing", "pos": 0.0, "end": DURATION, "updated": loop_start}
+             "album": "", "status": status, "pos": 0.0, "end": DURATION, "updated": loop_start}
         print(json.dumps([s], ensure_ascii=False), flush=True)
         time.sleep(0.3)
 

@@ -40,7 +40,10 @@ FEED_OVERRIDE = os.environ.get("LYRICS_HUD_FEED")  # test only: a .py that print
 SETTINGS_PATH = os.environ.get("LYRICS_HUD_SETTINGS", os.path.join(HERE, "settings.json"))
 LOG_PATH = os.path.join(HERE, "lyrics_hud.log")
 DEFAULTS = {"x": None, "y": 60, "width": 760, "alpha": 0.80, "offset": 0.0,
-            "font_size": 20, "show_grip": True}
+            "font_size": 20, "show_grip": True,
+            "auto_hide": True,         # hide while nothing is playing
+            "hide_after": 10,          # ...after this many seconds
+            "music_apps_only": True}   # follow YouTube Music only, not other players/videos
 # App ids that are YouTube Music: Pear Desktop, and the YouTube Music web app in Edge.
 YTM_APP_HINTS = ("youtube-music", "cinhimbnkkaeohfgghhklpknlkffjgod")
 
@@ -182,6 +185,14 @@ class Playback:
         return min(p, self.end) if self.end > 0 else p
 
 
+def should_show(last_active, now: float, auto_hide: bool, hide_after: float) -> bool:
+    """Auto-hide rule: visible while playing and for `hide_after` seconds after;
+    `last_active` is when music was last seen playing (None = not since start)."""
+    if not auto_hide:
+        return True
+    return last_active is not None and now - last_active <= hide_after
+
+
 VALID_TIME = 1e9  # LastUpdatedTime before 2001 means "not set"
 
 
@@ -261,6 +272,7 @@ class FeedCtl:
 
     def __init__(self, art_px: int):
         self.art_px, self.proc, self.restarting = art_px, None, False
+        self.music_only = True
 
     def restart(self, art_px: int):
         if art_px == self.art_px:
@@ -291,7 +303,7 @@ def feed_loop(st: State, stop: threading.Event, ctl: FeedCtl):
                 continue
             sessions = sessions if isinstance(sessions, list) else [sessions]
             st.store_art(sessions)
-            s = pick_session(sessions)
+            s = pick_session([x for x in sessions if is_ytm(x)] if ctl.music_only else sessions)
             if s is None:
                 st.set_status("沒有正在播放的歌曲")
                 continue
@@ -392,7 +404,10 @@ class Hud:
         self.tk, self.st, self.s, self.ctl = tk, st, settings, ctl
         self.keys: queue.Queue = queue.Queue()
         self.failed_keys: list = []
-        self.hidden, self.toast, self.toast_until = False, "", 0.0
+        # Ctrl+Alt+H / nothing playing (start hidden until music plays)
+        self.manual_hidden, self.auto_hidden = False, bool(settings["auto_hide"])
+        self.last_active = None
+        self.toast, self.toast_until = "", 0.0
         self.last_render, self.next_topmost = None, 0.0
         self.drag = (0, 0)
         self.rs = None
@@ -511,8 +526,13 @@ class Hud:
         self.shown_art = None
         self.last_render = None
 
+    @property
+    def hidden(self) -> bool:
+        return self.manual_hidden or self.auto_hidden
+
     def apply_style(self):
-        # Tk's "-alpha" rewrites the extended style, so set it before set_exstyle
+        # Tk's "-alpha" rewrites the extended style, so set every "-alpha" first
+        self.root.attributes("-alpha", 0.0 if self.hidden else self.s["alpha"])
         self.art_win.attributes("-alpha", 0.0 if self.hidden else 1.0)
         set_exstyle(self.hwnd, True)     # card: clicks always go through to the game
         set_exstyle(self.art_hwnd, True)
@@ -562,9 +582,19 @@ class Hud:
         self.save()
 
     def toggle_hide(self):
-        self.hidden = not self.hidden
-        self.root.attributes("-alpha", 0.0 if self.hidden else self.s["alpha"])
-        self.apply_style()  # after "-alpha", which resets click-through
+        self.manual_hidden = not self.manual_hidden
+        self.apply_style()
+
+    def update_auto_hide(self):
+        with self.st.lock:
+            active = self.st.status is None and self.st.play.playing
+        now = time.monotonic()
+        if active:
+            self.last_active = now
+        auto = not should_show(self.last_active, now, self.s["auto_hide"], self.s["hide_after"])
+        if auto != self.auto_hidden:
+            self.auto_hidden = auto
+            self.apply_style()
 
     def quit(self):
         self.save()
@@ -672,6 +702,7 @@ class Hud:
                     return
         except queue.Empty:
             pass
+        self.update_auto_hide()
         self.update_art()
         r = self.texts()
         if r != self.last_render:
@@ -694,7 +725,7 @@ class Hud:
 
 
 def main():
-    logging.basicConfig(filename=LOG_PATH, level=logging.WARNING,
+    logging.basicConfig(filename=LOG_PATH, level=logging.WARNING, encoding="utf-8",
                         format="%(asctime)s %(levelname)s %(message)s")
     name = "Local\\lyrics-hud-" + ("test" if FEED_OVERRIDE else "single-instance")
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, name)
@@ -706,7 +737,9 @@ def main():
         pass
     st, stop = State(), threading.Event()
     ctl = FeedCtl(0)
-    hud = Hud(st, load_settings(), ctl)
+    settings = load_settings()
+    ctl.music_only = bool(settings["music_apps_only"])
+    hud = Hud(st, settings, ctl)
     ctl.art_px = hud.art_px
     threading.Thread(target=feed_loop, args=(st, stop, ctl), daemon=True).start()
     try:
