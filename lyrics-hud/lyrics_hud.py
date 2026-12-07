@@ -12,7 +12,7 @@ Global hotkeys:
   Ctrl+Alt+L  show / hide the drag grip
   Ctrl+Alt+H  hide / show
   Ctrl+Alt+P  play / pause
-  Ctrl+Alt+,  previous song              Ctrl+Alt+.  next song
+  Ctrl+Alt+B  previous song              Ctrl+Alt+N  next song
   Ctrl+Alt+]  lyrics 0.25 s earlier      Ctrl+Alt+[  lyrics 0.25 s later
   Ctrl+Alt+=  bigger text                Ctrl+Alt+-  smaller text
   Ctrl+Alt+Q  quit
@@ -365,7 +365,9 @@ MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 WM_HOTKEY = 0x0312
 HOTKEYS = {1: (0x4C, "lock"), 2: (0x48, "hide"), 3: (0xDD, "earlier"),
            4: (0xDB, "later"), 5: (0xBB, "bigger"), 6: (0xBD, "smaller"), 7: (0x51, "quit"),
-           8: (0x50, "playpause"), 9: (0xBC, "prev"), 10: (0xBE, "next")}  # P , .
+           8: (0x50, "playpause"), 9: (0x42, "prev"), 10: (0x4E, "next")}  # P B N
+# Not Ctrl+Alt+, or . : the Chinese IME uses Ctrl+Alt+, to open its symbol keyboard,
+# and a registered hotkey would take it away.
 
 
 def control_at(px: int, py: int, rect) -> str | None:
