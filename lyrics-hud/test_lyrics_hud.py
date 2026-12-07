@@ -76,6 +76,55 @@ class FindLyrics(unittest.TestCase):
         self.assertEqual(h.find_lyrics("S", "A", 200, search=boom)["kind"], "none")
 
 
+def ne(i, name, artist, dur):
+    return {"id": i, "name": name, "artist": artist, "duration": dur}
+
+
+NE_LRC = "[00:00.50]作词 : 某人\n[00:01.00]作曲 : 某人\n[00:05.00]第一句\n[00:09.00]鼓起勇气说：你好\n[00:13.00]第三句\n"
+
+
+class NetEase(unittest.TestCase):
+    def test_skips_covers_and_other_songs_then_cleans_credits(self):
+        results = [ne(1, "告白气球 (Live)", "路人甲", 215), ne(2, "晴天", "周杰伦", 216),
+                   ne(3, "告白气球", "周杰伦", 300), ne(4, "告白气球", "周杰伦", 215.5)]
+        asked = []
+        res = h.netease_find("告白氣球", "周杰倫", 215, search=lambda q: results,
+                             lyric=lambda i: asked.append(i) or NE_LRC)
+        self.assertEqual(asked, [4])  # wrong artist, wrong title, wrong length are never fetched
+        self.assertEqual(res["source"], "NetEase #4")
+        words = [w for _, w in res["lines"]]
+        self.assertEqual(words, ["第一句", "鼓起勇氣說：你好", "第三句"])  # credits gone, Traditional
+
+    def test_japanese_is_not_converted_and_too_short_is_rejected(self):
+        jp = "[00:01.00]作詞：Ayase\n[00:05.00]沈むように溶けてゆくように\n[00:09.00]二人だけの空が広がる夜に\n[00:13.00]会いたい\n"
+        res = h.netease_find("夜に駆ける", "YOASOBI", 261, search=lambda q: [ne(9, "夜に駆ける", "YOASOBI", 261)],
+                             lyric=lambda i: jp)
+        self.assertEqual([w for _, w in res["lines"]][2], "会いたい")  # not turned into 會
+        self.assertIsNone(h.netease_find("S", "A", 200, search=lambda q: [ne(1, "S", "A", 200)],
+                                         lyric=lambda i: "[00:01.00]纯音乐，请欣赏\n"))
+
+    def test_network_errors_mean_no_result(self):
+        def boom(*a):
+            raise OSError("blocked")
+        self.assertIsNone(h.netease_find("S", "A", 200, search=boom))
+        self.assertIsNone(h.netease_find("S", "A", 200, search=lambda q: [ne(1, "S", "A", 200)], lyric=boom))
+
+    def test_lrclib_first_then_fallback_then_lrclib_plain(self):
+        synced = {"kind": "synced", "lines": [(1.0, "x")], "source": "NetEase #1"}
+        lrclib_synced = lambda p: [rec(1, "A", 200)]
+        lrclib_plain = lambda p: [rec(2, "A", 200, synced=False)]
+        called = []
+        other = lambda *a: called.append(a) or synced
+        self.assertEqual(h.find_lyrics("S", "A", 200, search=lrclib_synced, fallbacks=(other,))["source"], "LRCLIB #1")
+        self.assertEqual(called, [])                       # LRCLIB had it: NetEase not asked
+        self.assertEqual(h.find_lyrics("S", "A", 200, search=lrclib_plain, fallbacks=(other,)), synced)
+        self.assertEqual(h.find_lyrics("S", "A", 200, search=lrclib_plain, fallbacks=(lambda *a: None,))["kind"], "plain")
+
+    def test_zh_convert(self):
+        self.assertEqual(h.zh_convert("告白氣球 周杰倫", True), "告白气球 周杰伦")
+        self.assertEqual(h.zh_convert("", True), "")
+
+
 PEAR = "com.github.th-ch.youtube-music"
 
 

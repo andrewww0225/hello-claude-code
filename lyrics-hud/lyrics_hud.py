@@ -4,7 +4,8 @@ Python standard library only.
 Song + playback position come from Windows' media controls (the media flyout
 you see when pressing a volume key), read by smtc_feed.ps1. Works with Pear
 Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
-Lyrics come from LRCLIB (https://lrclib.net).
+Lyrics come from LRCLIB (https://lrclib.net); when it has no synced lyrics,
+NetEase Cloud Music is tried next.
 
 Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
 Hover over the cover for previous / play-pause / next buttons.
@@ -36,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 LRCLIB = os.environ.get("LYRICS_HUD_LRCLIB", "https://lrclib.net")
+NETEASE = os.environ.get("LYRICS_HUD_NETEASE", "https://music.163.com")
 USER_AGENT = "lyrics-hud/1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEED_SCRIPT = os.path.join(HERE, "smtc_feed.ps1")
@@ -134,9 +136,108 @@ def lrclib_search(params: dict):
     return http_json(f"{LRCLIB}/api/search?{urllib.parse.urlencode(params)}") or []
 
 
+# ------------------------------------------------------------- NetEase ---
+# Second source, tried only when LRCLIB has no synced lyrics. Unofficial API:
+# if it changes or blocks us, lookups just fall back to LRCLIB's result.
+_LCMAP_SIMPLIFIED, _LCMAP_TRADITIONAL = 0x02000000, 0x04000000
+_KANA = re.compile(r"[぀-ヿ]")
+_CREDIT = re.compile(r"^\s*(?:作词|作詞|作曲|编曲|編曲|词|詞|曲|制作人|製作人|制作|製作|监制|監製|出品|发行|發行|"
+                     r"混音|母带|母帶|录音|錄音|和声|和聲|吉他|贝斯|貝斯|鼓|键盘|鍵盤|弦乐|弦樂|配唱|人声|人聲|"
+                     r"OP|SP|ISRC|Lyrics?|Lyricist|Compose[rd]?|Arrange[rd]?|Produce[rd]?|Mix(?:ed|ing)?|"
+                     r"Master(?:ed|ing)?|Vocals?)(?:\s+by)?\s*(?:/[^:：]{1,12})?\s*[:：]", re.I)
+
+
+def zh_convert(text: str, simplified: bool) -> str:
+    """Traditional <-> Simplified Chinese via Windows (character by character,
+    so e.g. 后 stays 后). Returns the text unchanged if Windows can't do it."""
+    if not text:
+        return text
+    try:
+        f = ctypes.windll.kernel32.LCMapStringEx
+        f.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_int,
+                      ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        flag = _LCMAP_SIMPLIFIED if simplified else _LCMAP_TRADITIONAL
+        n = f("zh-CN", flag, text, len(text), None, 0, None, None, None)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        return buf.value if n and f("zh-CN", flag, text, len(text), buf, n, None, None, None) else text
+    except (AttributeError, OSError):
+        return text
+
+
+def clean_netease_lines(lines: list[tuple[float, str]]) -> list[tuple[float, str]]:
+    """Drop credit lines (作词 : …) and show Chinese lyrics in Traditional
+    characters. Lyrics with kana are Japanese and are left as they are."""
+    lines = [(t, w) for t, w in lines if not _CREDIT.match(w)]
+    if any(_KANA.search(w) for _, w in lines):
+        return lines
+    return [(t, zh_convert(w, simplified=False)) for t, w in lines]
+
+
+def netease_get(path: str, params: dict):
+    req = urllib.request.Request(f"{NETEASE}{path}?{urllib.parse.urlencode(params)}",
+                                 headers={"User-Agent": USER_AGENT, "Referer": "https://music.163.com/"})
+    with urllib.request.urlopen(req, timeout=8.0) as r:
+        return json.loads(r.read() or b"null")
+
+
+def netease_search(q: str) -> list[dict]:
+    d = netease_get("/api/search/get", {"s": q, "type": 1, "limit": 10}) or {}
+    return [{"id": s.get("id"), "name": s.get("name") or "", "duration": (s.get("duration") or 0) / 1000,
+             "artist": " & ".join(a.get("name") or "" for a in s.get("artists") or [])}
+            for s in (d.get("result") or {}).get("songs") or []]
+
+
+def netease_lyric(song_id) -> str:
+    d = netease_get("/api/song/lyric", {"id": song_id, "lv": 1}) or {}
+    return (d.get("lrc") or {}).get("lyric") or ""
+
+
+def _title_similarity(a: str, b: str) -> float:
+    a, b = re.sub(r"\s+", "", a.lower()), re.sub(r"\s+", "", b.lower())
+    if a and b and (a in b or b in a):
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def netease_find(title: str, artist: str, duration: float,
+                 search=netease_search, lyric=netease_lyric) -> dict | None:
+    """Synced lyrics from NetEase, or None. A result must match the artist, the
+    title and (when known) the track length, so a cover or another song is skipped."""
+    s_title, s_artist = zh_convert(title, True), zh_convert(artist, True)
+    seen, cands = set(), []
+    for q in dict.fromkeys([f"{s_title} {s_artist}", f"{title} {artist}", s_title]):
+        try:
+            results = search(q)
+        except Exception as e:
+            log.warning("NetEase search %r failed: %s", q, e)
+            continue
+        for r in results:
+            if r["id"] in seen:
+                continue
+            seen.add(r["id"])
+            a_sim = max(artist_similarity(artist, r["artist"]), artist_similarity(s_artist, r["artist"]))
+            t_sim = max(_title_similarity(title, r["name"]), _title_similarity(s_title, r["name"]))
+            dd = abs(r["duration"] - duration) if duration and r["duration"] else 0.0
+            if a_sim >= 0.5 and t_sim >= 0.6 and dd <= SYNC_TOLERANCE:
+                cands.append(((dd, -t_sim, -a_sim), r))
+        if cands:
+            break
+    for _, r in sorted(cands, key=lambda c: c[0])[:3]:
+        try:
+            lines = clean_netease_lines(parse_lrc(lyric(r["id"])))
+        except Exception as e:
+            log.warning("NetEase lyric %s failed: %s", r["id"], e)
+            continue
+        if sum(1 for _, w in lines if w) >= 3:  # a handful of real lines, not just "纯音乐"
+            return {"kind": "synced", "lines": lines, "source": f"NetEase #{r['id']}"}
+    return None
+
+
 def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
-                search=lrclib_search) -> dict:
-    """Returns {'kind': synced|plain|instrumental|none, 'lines': [...], 'source': str}."""
+                search=lrclib_search, fallbacks=()) -> dict:
+    """Returns {'kind': synced|plain|instrumental|none, 'lines': [...], 'source': str}.
+    `fallbacks` are other sources (like netease_find) tried in order when LRCLIB
+    has no synced lyrics; LRCLIB's plain/instrumental result is used only after them."""
     strict = [{"track_name": title, "artist_name": artist}]
     loose = [{"q": f"{title} {artist}"}, {"q": title}]
     if alt_title and alt_title != title:
@@ -154,6 +255,14 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
                     "source": f"LRCLIB #{rec.get('id')}"}
         if kind and fallback[0] is None:
             fallback = (kind, rec)
+    for other in fallbacks:
+        try:
+            res = other(title, artist, duration)
+        except Exception as e:
+            log.warning("%s failed: %s", getattr(other, "__name__", other), e)
+            continue
+        if res:
+            return res
     kind, rec = fallback
     if kind is None:
         return {"kind": "none", "lines": [], "source": ""}
@@ -258,7 +367,7 @@ class State:
 def fetch_lyrics(st: State, s: dict):
     key = ((s.get("title") or "").strip(), (s.get("artist") or "").strip())
     try:
-        res = find_lyrics(key[0], key[1], float(s.get("end") or 0))
+        res = find_lyrics(key[0], key[1], float(s.get("end") or 0), fallbacks=(netease_find,))
     except Exception as e:
         log.exception("lyrics lookup failed")
         res = {"kind": "error", "lines": [], "source": str(e)}
