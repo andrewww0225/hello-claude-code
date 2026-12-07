@@ -33,7 +33,7 @@
 | Ctrl+Alt+L | 顯示／隱藏右上角的拖曳把手 |
 | Ctrl+Alt+H | 隱藏／顯示 |
 | Ctrl+Alt+P | 播放／暫停 |
-| Ctrl+Alt+, / . | 上一首／下一首 |
+| Ctrl+Alt+B / N | 上一首／下一首（B、N 左右相鄰；不用 `,` 是因為中文輸入法的 Ctrl+Alt+, 是開符號鍵盤） |
 | Ctrl+Alt+] / [ | 歌詞提早／延後 0.25 秒 |
 | Ctrl+Alt+= / - | 字放大／縮小 |
 | Ctrl+Alt+Q | 結束 |
