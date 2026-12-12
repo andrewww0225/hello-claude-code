@@ -1,5 +1,6 @@
 """Unit tests on fake data (no network, no window). Run: py -m unittest -v"""
 import unittest
+from unittest import mock
 
 import lyrics_hud as h
 
@@ -123,6 +124,74 @@ class NetEase(unittest.TestCase):
     def test_zh_convert(self):
         self.assertEqual(h.zh_convert("告白氣球 周杰倫", True), "告白气球 周杰伦")
         self.assertEqual(h.zh_convert("", True), "")
+
+
+class Furigana(unittest.TestCase):
+    def test_reading_goes_only_over_the_kanji(self):
+        self.assertEqual(h.word_ruby("溶け", "とけ"), [("溶", "と"), ("け", "")])
+        self.assertEqual(h.word_ruby("食べ物", "たべもの"), [("食", "た"), ("べ", ""), ("物", "もの")])
+        self.assertEqual(h.word_ruby("二人", "ふたり"), [("二人", "ふたり")])
+        self.assertEqual(h.word_ruby("メディア", "めでぃあ"), [("メディア", "")])
+        self.assertEqual(h.word_ruby("走る", "らん"), [("走る", "らん")])  # reading does not line up
+        self.assertEqual(h.word_ruby("フェンス越し", "ふぇんすごし"), [("フェンス", ""), ("越", "ご"), ("し", "")])
+
+    def test_loanwords_get_katakana(self):
+        self.assertEqual(h.word_ruby("珈琲", "こーひー"), [("珈琲", "コーヒー")])
+        segs = h.line_ruby("煙草と洋燈と夜", [("煙草", "たばこ"), ("と", "と"), ("洋", "ひろし"), ("燈", "とう"),
+                                           ("と", "と"), ("夜", "よる")])
+        self.assertEqual(segs, [("煙草", "タバコ"), ("と", ""), ("洋燈", "ランプ"), ("と", ""), ("夜", "よる")])
+
+    def test_repeat_sign_repeats_the_reading(self):
+        self.assertEqual(h.line_ruby("磊々と", [("磊", "らい"), ("々", "くりかえし"), ("と", "と")]),
+                         [("磊々", "らいらい"), ("と", "")])
+        self.assertEqual(h.line_ruby("々", [("々", "くりかえし")]), [("々", "")])
+
+    def test_line_text_is_never_changed(self):
+        line = "「夜」 に Hello 溶ける"
+        segs = h.line_ruby(line, [("夜", "よる"), ("missing", "x"), ("に", "に"), ("溶ける", "とける")])
+        self.assertEqual("".join(t for t, _ in segs), line)
+        self.assertEqual([s for s in segs if s[1]], [("夜", "よる"), ("溶", "と")])
+        self.assertEqual(h.line_ruby("夜", []), [("夜", "")])
+
+    def test_only_japanese_songs_are_analyzed(self):
+        def never(texts):
+            raise AssertionError("should not be called")
+        self.assertEqual(h.find_ruby([(1.0, "我聽見雨滴落在青青草地"), (2.0, "你の溫柔像羽毛")], never), {})
+        self.assertEqual(h.find_ruby([(1.0, "Hello"), (2.0, "")], never), {})
+        asked = []
+        got = h.find_ruby([(1.0, "夜に"), (2.0, ""), (3.0, "夜に")],
+                          lambda t: asked.append(t) or [[("夜", "よる"), ("に", "に")]])
+        self.assertEqual(asked, [["夜に"]])  # repeated lines once, empty lines never
+        self.assertEqual(got, {"夜に": [("夜", "よる"), ("に", "")]})
+
+    def test_wrapping(self):
+        big, small = (lambda s: 10 * len(s)), (lambda s: 5 * len(s))
+        rows = h.layout_ruby([("心", "こころ"), ("のなか", "")], big, small, 1000)
+        self.assertEqual(rows, [[(0, 15, "心", "こころ"), (15, 30, "のなか", "")]])  # wide reading makes room
+        rows = h.layout_ruby([("ああ", ""), ("世界", "せかい"), ("はい", "")], big, small, 35)
+        self.assertEqual([[p[2] for p in r] for r in rows], [["ああ"], ["世界", "は"], ["い"]])
+        rows = h.layout_ruby([("I love you", "")], big, small, 60)
+        self.assertEqual([[p[2] for p in r] for r in rows], [["I love "], ["you"]])  # words stay whole
+
+    def test_setting_off_or_analyzer_failure_keeps_the_plain_lyrics(self):
+        song = {"kind": "synced", "lines": [(1.0, "夜に")], "source": "x"}
+        s, ruby = sess(PEAR, "s", "Playing"), {"夜に": [("夜", "よる"), ("に", "")]}
+
+        def boom(lines):
+            raise OSError("no analyzer")
+        for on, find, want in [(True, lambda lines: ruby, ruby), (True, boom, None), (False, boom, None)]:
+            st = h.State()
+            st.furigana = on
+            st.feed(s)
+            with mock.patch.object(h, "find_lyrics", lambda *a, **k: song), mock.patch.object(h, "find_ruby", find):
+                h.fetch_lyrics(st, s)
+            self.assertEqual((st.lyrics["lines"], st.lyrics.get("ruby")), (song["lines"], want))
+
+    def test_windows_analyzer(self):  # really runs yomi.ps1
+        got = h.windows_yomi(["二人だけの空", "Hello", "夜"])
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0][0], ("二人", "ふたり"))
+        self.assertEqual(got[2], [("夜", "よる")])
 
 
 PEAR = "com.github.th-ch.youtube-music"
