@@ -126,6 +126,58 @@ class NetEase(unittest.TestCase):
         self.assertEqual(h.zh_convert("", True), "")
 
 
+ROMAJI = ("[00:01.00]Nee, daarin, watashi no koto, hontou ni aishite kuremasu ka?\n"
+          "[00:05.00]Ootomatikku na kiken shingou, odori kurutte mo, zenzen ii yo\n")
+
+
+class Romaji(unittest.TestCase):
+    def test_detection(self):
+        self.assertTrue(h.is_romaji(h.parse_lrc(ROMAJI)))
+        for other in ["I can make it to the top, no one is here to save me tonight", "ねえ ダーリン watashi no koto wa kimi ni",
+                      "我聽見雨滴落在青青草地", "Te quiero mucho mi amor, no me dejes solo", "Geudaereul saranghae naneun neoreul", ""]:
+            self.assertFalse(h.is_romaji([(0.0, other)]), other)
+
+    def test_japanese_script_is_preferred_and_romaji_is_the_last_resort(self):
+        latin = dict(rec(1, "natori", 219), syncedLyrics=ROMAJI)
+        jp = dict(rec(2, "natori", 221), syncedLyrics="[00:01.00]ねぇ、ダーリン")
+        net = {"kind": "synced", "lines": [(1.0, "ねぇ、ダーリン")], "source": "NetEase #1"}
+
+        def find(results, other):
+            return h.find_lyrics("Puppet", "natori", 219, search=lambda p: results, fallbacks=(lambda *a: other,))["source"]
+        self.assertEqual(find([latin, jp], net), "LRCLIB #2")  # even though romaji fits the length better
+        self.assertEqual(find([latin], net), "NetEase #1")
+        self.assertEqual(find([latin], None), "LRCLIB #1")
+
+    def test_finds_the_japanese_version_under_another_title_and_artist(self):
+        songs = {"Osmanthus natori": [ne(1, "Osmanthus", "Kiho", 276.906)],     # same title and length, other song
+                 "なとり": [ne(2, "ターミナル", "なとり", 277.0), ne(3, "金木犀", "なとり", 276.851),
+                          ne(4, "劇場", "なとり", 240.674)]}
+        asked = []
+
+        def find(romaji, same=lambda lines, r: lines[0][1] == "歌3"):
+            asked.clear()
+            return h.netease_find("Osmanthus", "natori", 276.77, romaji, search=lambda q: songs.get(q, []),
+                                  lyric=lambda i: asked.append(i) or f"[00:01.00]歌{i}\n[00:02.00]の\n[00:03.00]は\n",
+                                  artists=lambda a: ["なとり"], same=same)
+        self.assertEqual(find([(1.0, "romaji")])["source"], "NetEase #3")
+        self.assertNotIn(1, asked)  # other artist
+        self.assertNotIn(4, asked)  # other length
+        self.assertIsNone(find([(1.0, "romaji")], same=lambda *a: False))  # lyrics differ: not used
+        self.assertIsNone(find(None))  # nothing to compare with: title must match
+        self.assertEqual(asked, [])
+
+    def test_kana_to_romaji(self):
+        self.assertEqual(h.kana_to_romaji("きょうしゃしんちゃんじゃふぁティ"), "kyoushashinchanjafati")
+        self.assertEqual(h.sound_key("Nee, Dāarin, hontou wo"), h.sound_key(h.kana_to_romaji("ねえ、ダーリン、ほんとうを")))
+
+    def test_same_song_compares_the_sound(self):  # really runs yomi.ps1
+        romaji = h.parse_lrc(ROMAJI)
+        self.assertTrue(h.same_song([(1.0, "ねぇ、ダーリン、私のこと、本当に愛してくれますか？"),
+                                     (5.0, "オートマティックな危険信号、踊り狂っても、全然いいよ")], romaji))
+        self.assertFalse(h.same_song([(1.0, "沈むように溶けてゆくように"), (2.0, "二人だけの空が広がる夜に")], romaji))
+        self.assertFalse(h.same_song([], romaji))
+
+
 class Furigana(unittest.TestCase):
     def test_reading_goes_only_over_the_kanji(self):
         self.assertEqual(h.word_ruby("溶け", "とけ"), [("溶", "と"), ("け", "")])
