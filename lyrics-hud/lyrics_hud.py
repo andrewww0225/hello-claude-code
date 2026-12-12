@@ -5,8 +5,8 @@ Song + playback position come from Windows' media controls (the media flyout
 you see when pressing a volume key), read by smtc_feed.ps1. Works with Pear
 Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
 Lyrics come from LRCLIB (https://lrclib.net); when it has no synced lyrics,
-NetEase Cloud Music is tried next. Japanese lyrics are shown in hiragana
-(words written in katakana stay as they are), using the analyzer built into Windows (yomi.ps1).
+NetEase Cloud Music is tried next. Japanese lyrics get small kana readings
+(furigana) above the kanji, from the analyzer built into Windows (yomi.ps1).
 
 Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
 Hover over the cover for previous / play-pause / next buttons.
@@ -51,7 +51,7 @@ DEFAULTS = {"x": None, "y": 60, "width": 760, "alpha": 0.80, "offset": 0.0,
             "auto_hide": True,         # hide while nothing is playing
             "hide_after": 10,          # ...after this many seconds
             "music_apps_only": True,   # follow YouTube Music only, not other players/videos
-            "hiragana": True}          # show Japanese lyrics in hiragana
+            "furigana": True}          # small kana readings above kanji in Japanese lyrics
 # App ids that are YouTube Music: Pear Desktop, and the YouTube Music web app in Edge.
 YTM_APP_HINTS = ("youtube-music", "cinhimbnkkaeohfgghhklpknlkffjgod")
 
@@ -272,76 +272,133 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
     return {"kind": kind, "lines": [], "source": f"LRCLIB #{rec.get('id')}"}
 
 
-# ----------------------------------------------- Japanese -> hiragana ---
-_KANJI = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3005\u3006]")
-_ENDS_HIRAGANA = re.compile(r"[\u3041-\u309e]$")
-_STARTS_PHRASE = re.compile(r"[\u30a1-\u30fa\u3400-\u9fff\uf900-\ufaff]")  # katakana or kanji
+# ----------------------------------- readings above kanji (furigana) ---
+# A lyric line with readings is a list of (text, reading); reading "" = none shown.
+_KANJI = r"[\u3400-\u9fff\uf900-\ufaff\u3005\u3006]"
+_KANJI_RUN = re.compile(f"({_KANJI}+)")
+_TOKEN = re.compile(r"[^\W\u3000-\u9fff\uf900-\ufaff]+[^\w\s\u3000-\u9fff]*\s*|.", re.S)
+
+
+# Loanwords written in kanji: their reading goes in katakana. Readings with a long
+# vowel mark (珈琲 = こーひー) are recognised without being listed here.
+LOANWORDS = {"煙草": "タバコ", "硝子": "ガラス", "倶楽部": "クラブ", "釦": "ボタン", "浪漫": "ロマン",
+             "頁": "ページ", "瓦斯": "ガス", "麺麭": "パン", "檸檬": "レモン", "燐寸": "マッチ", "襯衣": "シャツ",
+             "洋燈": "ランプ", "洋杯": "コップ", "洋琴": "ピアノ", "卓子": "テーブル", "基督": "キリスト",
+             "弗": "ドル", "糎": "センチ", "瓩": "キログラム", "雲呑": "ワンタン",
+             "亜米利加": "アメリカ", "英吉利": "イギリス", "仏蘭西": "フランス", "独逸": "ドイツ", "伊太利": "イタリア",
+             "巴里": "パリ", "倫敦": "ロンドン", "上海": "シャンハイ", "北京": "ペキン", "香港": "ホンコン", "釜山": "プサン"}
+
+
+def to_katakana(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" else c for c in s)
 
 
 def to_hiragana(s: str) -> str:
-    return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" or c in "ヽヾ" else c for c in s)
+    return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in s)
 
 
 def is_japanese(lines) -> bool:
     """Real Japanese, not a Chinese song with a decorative の here and there."""
     text = "".join(w for _, w in lines)
-    kana, kanji = len(_KANA.findall(text)), len(_KANJI.findall(text))
+    kana, kanji = len(_KANA.findall(text)), len(re.findall(_KANJI, text))
     return kana > 0 and kana >= 0.15 * (kana + kanji)
 
 
-def word_to_hiragana(word: str, yomi: str) -> str:
-    """Only the kanji are replaced: ('フェンス越し', 'ふぇんすごし') -> 'フェンスごし'."""
-    if not yomi or not _KANJI.search(word):
-        return word
-    parts = [p for p in re.split(f"({_KANJI.pattern}+)", word) if p]
-    m = re.fullmatch("".join("(.+?)" if _KANJI.match(p) else re.escape(to_hiragana(p)) for p in parts),
-                     to_hiragana(yomi))
-    if not m:  # the reading does not line up with the word: use it whole
-        return to_hiragana(yomi)
+def word_ruby(word: str, yomi: str) -> list[tuple[str, str]]:
+    """('溶け', 'とけ') -> [('溶', 'と'), ('け', '')]: readings only over the kanji,
+    in hiragana, or in katakana when the kanji stand for a loanword (珈琲, コーヒー)."""
+    parts = [p for p in _KANJI_RUN.split(word) if p]
+    if not yomi or not re.search(_KANJI, word):
+        return [(word, "")]
+    loan = word in LOANWORDS or "ー" in yomi  # native readings are never written with ー
+    show = to_katakana if loan else to_hiragana
+    pat = "".join("(.+?)" if _KANJI_RUN.fullmatch(p) else re.escape(to_hiragana(p)) for p in parts)
+    m = re.fullmatch(pat, to_hiragana(yomi))
+    if not m:  # the reading does not line up with the word: put it over all of it
+        return [(word, show(yomi))]
     got = iter(m.groups())
-    return "".join(next(got) if _KANJI.match(p) else p for p in parts)
+    return [(p, show(next(got)) if _KANJI_RUN.fullmatch(p) else "") for p in parts]
 
 
-def line_to_hiragana(line: str, words) -> str:
-    """`words` = analyzer output [(text, reading), ...]. Kanji become their reading,
-    anything else (katakana words, English, punctuation) is kept.
-    All-hiragana text is hard to read unbroken, so a space is put where a phrase
-    starts: 二人だけの空が -> ふたりだけの そらが."""
-    out, at, prev = [], 0, ""
-    for word, yomi in words:
+def fix_words(words) -> list[tuple[str, str]]:
+    """Repair what the analyzer gets wrong: loanwords cut in two (洋|燈 -> 洋燈, ランプ)
+    and a lone 々, read as the sign's own name (磊|々 -> 磊々, らいらい)."""
+    out, i = [], 0
+    while i < len(words):
+        for n in (3, 2, 1):
+            text = "".join(w[0] for w in words[i:i + n])
+            if text in LOANWORDS:
+                out.append((text, LOANWORDS[text]))
+                i += n
+                break
+        else:
+            word, yomi = words[i]
+            if word == "々":
+                prev = out[-1] if out else ("", "")
+                if len(prev[0]) == 1 and re.match(_KANJI, prev[0]):
+                    out[-1] = (prev[0] + word, prev[1] * 2)
+                else:
+                    out.append((word, ""))
+            else:
+                out.append((word, yomi))
+            i += 1
+    return out
+
+
+def line_ruby(line: str, words) -> list[tuple[str, str]]:
+    """Analyzer words -> readings for the whole line; never changes the line's text."""
+    segs, at = [], 0
+    for word, yomi in fix_words(words):
         i = line.find(word, at) if word else -1
         if i < 0:
             continue
-        if i > at:  # text the analyzer left out, e.g. spaces
-            prev = line[at:i]
-            out.append(prev)
-        if (_ENDS_HIRAGANA.search(prev) and prev not in ("お", "ご")  # お/ご: polite prefixes
-                and _STARTS_PHRASE.match(word)):
-            out.append(" ")
-        out.append(word_to_hiragana(word, yomi))
-        at, prev = i + len(word), word
-    out.append(line[at:])
-    return "".join(out)
+        if i > at:
+            segs.append((line[at:i], ""))
+        segs += word_ruby(word, yomi)
+        at = i + len(word)
+    if at < len(line):
+        segs.append((line[at:], ""))
+    return segs
 
 
 def windows_yomi(texts: list[str]) -> list[list[tuple[str, str]]]:
     r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-File", YOMI_SCRIPT], input="\n".join(texts).encode("utf-8") + b"\n",
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
-                       creationflags=0x08000000)  # no window
+                       creationflags=0x08000000)
     rows = r.stdout.decode("utf-8-sig").replace("\r", "").split("\n")[:-1]
     if len(rows) != len(texts):
         raise ValueError(f"expected {len(texts)} lines of readings, got {len(rows)}")
     return [[tuple(w.split("\x1f", 1)) for w in row.split("\x1e") if "\x1f" in w] for row in rows]
 
 
-def hiragana_lines(lines, analyze=windows_yomi) -> list[tuple[float, str]] | None:
-    """The same timed lines in hiragana, or None if the song is not Japanese."""
+def find_ruby(lines, analyze=windows_yomi) -> dict:
+    """{line text: [(text, reading), ...]} for a Japanese song, {} for any other."""
     if not is_japanese(lines):
-        return None
+        return {}
     texts = list(dict.fromkeys(w for _, w in lines if w))
-    kana = {t: line_to_hiragana(t, words) for t, words in zip(texts, analyze(texts))}
-    return [(t, kana.get(w, w)) for t, w in lines]
+    return {t: line_ruby(t, words) for t, words in zip(texts, analyze(texts))}
+
+
+def layout_ruby(segs, measure, measure_ruby, wrap: int) -> list[list[tuple]]:
+    """Break a line into rows of (x, width, text, reading), at most `wrap` px wide
+    where possible. A kanji word and its reading are never separated."""
+    rows, x = [[]], 0
+    for text, yomi in segs:
+        for tok in ([text] if yomi else _TOKEN.findall(text)):
+            w = max(measure(tok), measure_ruby(yomi) if yomi else 0)
+            if rows[-1] and x + (w if yomi else measure(tok.rstrip())) > wrap:
+                rows.append([])
+                x = 0
+            last = rows[-1][-1] if rows[-1] else None
+            if last and not yomi and not last[3]:  # join plain text back into one piece
+                joined = last[2] + tok
+                rows[-1][-1] = (last[0], measure(joined), joined, "")
+                x = last[0] + measure(joined)
+            else:
+                rows[-1].append((x, w, tok, yomi))
+                x += w
+    return rows
 
 
 # ------------------------------------------------------- media sessions ---
@@ -395,7 +452,7 @@ class State:
         self.play = Playback()
         self.raw = None
         self.cache: dict[tuple, dict] = {}
-        self.hiragana = True
+        self.furigana = True
         self.art: dict[tuple, tuple] = {}  # song key -> (base64 PNG cover, size px)
 
     def store_art(self, sessions: list):
@@ -447,14 +504,14 @@ def fetch_lyrics(st: State, s: dict):
     except Exception as e:
         log.exception("lyrics lookup failed")
         res = {"kind": "error", "lines": [], "source": str(e)}
-    st.set_lyrics(key, res)  # show the lyrics at once; hiragana replaces them a moment later
+    st.set_lyrics(key, res)  # show the lyrics at once; readings follow a moment later
     try:
-        kana = hiragana_lines(res["lines"]) if st.hiragana else None
+        ruby = find_ruby(res["lines"]) if st.furigana else {}
     except Exception as e:
-        log.warning("no hiragana for %s: %s", key, e)
+        log.warning("no furigana for %s: %s", key, e)
         return
-    if kana:
-        st.set_lyrics(key, dict(res, lines=kana))
+    if ruby:
+        st.set_lyrics(key, dict(res, ruby=ruby))
 
 
 def feed_command(art_px: int) -> list[str]:
@@ -585,6 +642,7 @@ def hotkey_loop(q: queue.Queue, failed: list):
 FONT = "Microsoft JhengHei UI"
 # Apple-style dark palette (system gray 6 card, secondary-label grays)
 BG, FG, FG_DIM, FG_HEAD = "#1C1C1E", "#FFFFFF", "#8E8E93", "#8E8E93"
+FG_RUBY = "#D1D1D6"
 ART_BG, GRIP_BG, GRIP_DOT, GRIP_HOT = "#2C2C2E", "#2C2C2E", "#636366", "#E5E5EA"
 CARD_BORDER = 0x003C3A3A           # COLORREF (0x00BBGGRR) of #3A3A3C
 NO_BORDER = 0xFFFFFFFE             # DWMWA_COLOR_NONE
@@ -667,9 +725,13 @@ class Hud:
         self.head = tk.Label(root, bg=BG, fg=FG_HEAD, anchor="w", justify="left")
         self.cur = tk.Label(root, bg=BG, fg=FG, anchor="w", justify="left")
         self.nxt = tk.Label(root, bg=BG, fg=FG_DIM, anchor="w", justify="left")
+        # takes the place of `cur` for Japanese lyrics: text with small readings above
+        self.cur_cv = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0, width=1, height=1)
         right = (0, self.pad + self.grip_px)
         self.head.grid(row=0, column=1, sticky="sw", padx=right, pady=(self.pad, 0))
         self.cur.grid(row=1, column=1, sticky="w", padx=right, pady=(int(2 * sc), int(2 * sc)))
+        self.cur_cv.grid(row=1, column=1, sticky="w", padx=right, pady=(int(2 * sc), int(2 * sc)))
+        self.cur_cv.grid_remove()
         self.nxt.grid(row=2, column=1, sticky="nw", padx=right, pady=(0, self.pad))
         root.grid_columnconfigure(1, weight=1)
         root.grid_rowconfigure((0, 2), weight=1)
@@ -785,9 +847,12 @@ class Hud:
         self.font_msg = (FONT, max(10, int(f * 0.6)))
         self.head.configure(font=(FONT, max(9, int(f * 0.48))))
         self.nxt.configure(font=(FONT, max(9, int(f * 0.65))))
-        wrap = self.width - self.art_px - 2 * self.pad - self.gap - self.grip_px
-        self.cur.configure(wraplength=max(80, wrap))
-        self.nxt.configure(wraplength=max(80, wrap))
+        import tkinter.font as tkfont
+        self.ruby_base = tkfont.Font(root=self.root, font=self.font_cur)
+        self.ruby_small = tkfont.Font(root=self.root, font=(FONT, max(8, int(f * 0.5))))
+        self.wrap = max(80, self.width - self.art_px - 2 * self.pad - self.gap - self.grip_px)
+        self.cur.configure(wraplength=self.wrap)
+        self.nxt.configure(wraplength=self.wrap)
         self.art_slot.configure(width=self.art_px, height=self.art_px)
         self.blank = self.tk.PhotoImage(width=self.art_px, height=self.art_px)
         self.blank.put(ART_BG, to=(0, 0, self.art_px, self.art_px))
@@ -974,18 +1039,45 @@ class Hud:
         else:
             head = "Lyrics HUD"
         if status:
-            return head, status, "", True
+            return head, status, "", True, None
         kind = lyr["kind"]
         if kind == "synced":
             lines = lyr["lines"]
             i = line_index(times, pos + self.s["offset"])
             cur = (lines[i][1] or "♪") if i >= 0 else "♪"
             nxt = lines[i + 1][1] if i + 1 < len(lines) else ""
-            return head, cur, nxt, False
+            ruby = lyr.get("ruby")  # every line of a song with readings keeps the same height
+            return head, cur, nxt, False, (ruby.get(cur) or [(cur, "")]) if ruby else None
         msg = {"loading": "找歌詞中…", "plain": "這首只找到純文字歌詞，沒有時間軸",
                "instrumental": "（純音樂）", "none": "找不到這首歌的歌詞",
                "error": "查歌詞時發生錯誤（網路？）"}.get(kind, "")
-        return head, msg, "", True
+        return head, msg, "", True, None
+
+    def draw_current(self, text, is_msg, ruby):
+        """The current line: a plain label, or a canvas when the song has readings."""
+        if not ruby:
+            self.cur_cv.grid_remove()
+            self.cur.grid()
+            self.cur.configure(text=text, font=self.font_msg if is_msg else self.font_cur,
+                               fg=FG_DIM if is_msg else FG)
+            return
+        c, big, small = self.cur_cv, self.ruby_base, self.ruby_small
+        rows = layout_ruby(ruby, big.measure, small.measure, self.wrap)
+        top, row_h = small.metrics("linespace"), small.metrics("linespace") + big.metrics("linespace")
+        c.delete("all")
+        inset = 2  # a Label's own border + padding, so this lines up with the title and next line
+        for i, row in enumerate(rows):
+            for x, w, piece, yomi in row:
+                x += inset
+                mid = x + w / 2
+                if yomi:
+                    c.create_text(mid, i * row_h, text=yomi, anchor="n", font=small, fill=FG_RUBY)
+                    c.create_text(mid, i * row_h + top, text=piece, anchor="n", font=big, fill=FG)
+                else:
+                    c.create_text(x, i * row_h + top, text=piece, anchor="nw", font=big, fill=FG)
+        c.configure(width=inset + max((r[-1][0] + r[-1][1] for r in rows if r), default=1), height=row_h * len(rows))
+        self.cur.grid_remove()
+        c.grid()
 
     def update_art(self):
         with self.st.lock:
@@ -1019,10 +1111,9 @@ class Hud:
         self.update_art()
         r = self.texts()
         if r != self.last_render:
-            head, cur, nxt, is_msg = r
+            head, cur, nxt, is_msg, ruby = r
             self.head.configure(text=head)
-            self.cur.configure(text=cur, font=self.font_msg if is_msg else self.font_cur,
-                               fg=FG_DIM if is_msg else FG)
+            self.draw_current(cur, is_msg, ruby)
             self.nxt.configure(text=nxt)
             self.root.update_idletasks()
             # never shorter than the cover plus its margins
@@ -1053,7 +1144,7 @@ def main():
     ctl = FeedCtl(0)
     settings = load_settings()
     ctl.music_only = bool(settings["music_apps_only"])
-    st.hiragana = bool(settings["hiragana"])
+    st.furigana = bool(settings["furigana"])
     hud = Hud(st, settings, ctl)
     ctl.art_px = hud.art_px
     threading.Thread(target=feed_loop, args=(st, stop, ctl), daemon=True).start()
