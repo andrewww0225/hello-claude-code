@@ -5,8 +5,8 @@ Song + playback position come from Windows' media controls (the media flyout
 you see when pressing a volume key), read by smtc_feed.ps1. Works with Pear
 Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
 Lyrics come from LRCLIB (https://lrclib.net); when it has no synced lyrics,
-NetEase Cloud Music is tried next. Japanese lyrics are shown entirely in
-hiragana, using the analyzer built into Windows (yomi.ps1).
+NetEase Cloud Music is tried next. Japanese lyrics are shown in hiragana
+(words written in katakana stay as they are), using the analyzer built into Windows (yomi.ps1).
 
 Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
 Hover over the cover for previous / play-pause / next buttons.
@@ -289,9 +289,22 @@ def is_japanese(lines) -> bool:
     return kana > 0 and kana >= 0.15 * (kana + kanji)
 
 
+def word_to_hiragana(word: str, yomi: str) -> str:
+    """Only the kanji are replaced: ('フェンス越し', 'ふぇんすごし') -> 'フェンスごし'."""
+    if not yomi or not _KANJI.search(word):
+        return word
+    parts = [p for p in re.split(f"({_KANJI.pattern}+)", word) if p]
+    m = re.fullmatch("".join("(.+?)" if _KANJI.match(p) else re.escape(to_hiragana(p)) for p in parts),
+                     to_hiragana(yomi))
+    if not m:  # the reading does not line up with the word: use it whole
+        return to_hiragana(yomi)
+    got = iter(m.groups())
+    return "".join(next(got) if _KANJI.match(p) else p for p in parts)
+
+
 def line_to_hiragana(line: str, words) -> str:
     """`words` = analyzer output [(text, reading), ...]. Kanji become their reading,
-    katakana becomes hiragana, anything else (English, punctuation) is kept.
+    anything else (katakana words, English, punctuation) is kept.
     All-hiragana text is hard to read unbroken, so a space is put where a phrase
     starts: 二人だけの空が -> ふたりだけの そらが."""
     out, at, prev = [], 0, ""
@@ -301,13 +314,13 @@ def line_to_hiragana(line: str, words) -> str:
             continue
         if i > at:  # text the analyzer left out, e.g. spaces
             prev = line[at:i]
-            out.append(to_hiragana(prev))
+            out.append(prev)
         if (_ENDS_HIRAGANA.search(prev) and prev not in ("お", "ご")  # お/ご: polite prefixes
                 and _STARTS_PHRASE.match(word)):
             out.append(" ")
-        out.append(to_hiragana(yomi if yomi and _KANJI.search(word) else word))
+        out.append(word_to_hiragana(word, yomi))
         at, prev = i + len(word), word
-    out.append(to_hiragana(line[at:]))
+    out.append(line[at:])
     return "".join(out)
 
 

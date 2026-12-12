@@ -135,9 +135,16 @@ class Hiragana(unittest.TestCase):
     def test_english_punctuation_and_spaces_are_kept(self):
         line = "「夜」 に Hello 溶けるメディア"
         words = [("夜", "よる"), ("missing", "x"), ("に", "に"), ("溶ける", "とける"), ("メディア", "めでぃあ")]
-        self.assertEqual(h.line_to_hiragana(line, words), "「よる」 に Hello とける めでぃあ")
+        self.assertEqual(h.line_to_hiragana(line, words), "「よる」 に Hello とける メディア")
         self.assertEqual(h.line_to_hiragana("お前", [("お", "お"), ("前", "まえ")]), "おまえ")  # no space after お
-        self.assertEqual(h.line_to_hiragana("サヨナラー", []), "さよならー")
+        self.assertEqual(h.line_to_hiragana("さよなら", []), "さよなら")
+
+    def test_katakana_words_stay_katakana(self):
+        self.assertEqual(h.word_to_hiragana("メディア", "めでぃあ"), "メディア")
+        self.assertEqual(h.word_to_hiragana("フェンス越し", "ふぇんすごし"), "フェンスごし")  # even inside one word
+        self.assertEqual(h.word_to_hiragana("食べ物", "たべもの"), "たべもの")
+        self.assertEqual(h.word_to_hiragana("走る", "ラン"), "らん")  # reading does not line up
+        self.assertEqual(h.word_to_hiragana("夜", ""), "夜")
 
     def test_only_japanese_songs_are_converted(self):
         def never(texts):
