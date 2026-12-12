@@ -103,6 +103,21 @@ def artist_similarity(a: str, b: str) -> float:
 
 SYNC_TOLERANCE = 4.0  # seconds of track-length difference still OK for synced lyrics
 
+# Japanese written in Latin letters ("watashi no koto"): words made only of Japanese
+# syllables, plus some words that are common in Japanese and not in English.
+_ROMAJI_WORD = re.compile(r"(?:(?:[kgnhbpmr]y|[kgszjtdnhbpmrywf]|sh|ch|ts|kk|ss|tt|pp|ssh|tch|cch)?[aiueoāīūēō]|n(?![aiueo]))+")
+_ROMAJI_COMMON = frozenset("wa ga wo ni mo de kara made nai watashi boku kimi anata ore kono sono ano "
+                           "koto mono desu shite shita iru ita itta yo ne nani dare doko".split())
+
+
+def is_romaji(lines) -> bool:
+    text = " ".join(w for _, w in lines).lower()
+    if re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]", text):
+        return False
+    words = re.findall(r"[^\W\d_]+", text)
+    hits = sum(1 for w in words if _ROMAJI_WORD.fullmatch(w))
+    return len(words) >= 5 and hits >= 0.6 * len(words) and len(_ROMAJI_COMMON.intersection(words)) >= 3
+
 
 def pick_best(results, artist: str, duration: float, need_artist: bool = False):
     """Choose the best LRCLIB result. Returns (kind, record) or (None, None).
@@ -184,7 +199,7 @@ def netease_get(path: str, params: dict):
 
 
 def netease_search(q: str) -> list[dict]:
-    d = netease_get("/api/search/get", {"s": q, "type": 1, "limit": 10}) or {}
+    d = netease_get("/api/search/get", {"s": q, "type": 1, "limit": 50}) or {}
     return [{"id": s.get("id"), "name": s.get("name") or "", "duration": (s.get("duration") or 0) / 1000,
              "artist": " & ".join(a.get("name") or "" for a in s.get("artists") or [])}
             for s in (d.get("result") or {}).get("songs") or []]
@@ -202,13 +217,33 @@ def _title_similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def netease_find(title: str, artist: str, duration: float,
-                 search=netease_search, lyric=netease_lyric) -> dict | None:
+def netease_artists(artist: str) -> list[str]:
+    """Other spellings of an artist NetEase knows about (natori -> なとり)."""
+    d = netease_get("/api/search/get", {"s": artist, "type": 100, "limit": 10}) or {}
+    names = [[a.get("name") or ""] + list(a.get("alias") or []) for a in (d.get("result") or {}).get("artists") or []]
+    return [n[0] for n in names if artist.strip().lower() in [x.strip().lower() for x in n]]
+
+
+def netease_find(title: str, artist: str, duration: float, romaji=None, search=netease_search,
+                 lyric=netease_lyric, artists=netease_artists, same=None) -> dict | None:
     """Synced lyrics from NetEase, or None. A result must match the artist, the
-    title and (when known) the track length, so a cover or another song is skipped."""
+    title and (when known) the track length, so a cover or another song is skipped.
+    `romaji`: lines of the same song in Latin letters, if we have them. Then the
+    title may differ (Osmanthus / 金木犀), because the lyrics themselves are compared."""
+    same = same or same_song
     s_title, s_artist = zh_convert(title, True), zh_convert(artist, True)
+    names = [artist, s_artist]
+    queries = [f"{s_title} {s_artist}", f"{title} {artist}", s_title]
+    if romaji:
+        try:
+            other = artists(artist)
+        except Exception as e:
+            log.warning("NetEase artist %r failed: %s", artist, e)
+            other = []
+        names += other
+        queries = [f"{s_title} {s_artist}"] + [n for n in other if n not in names[:2]] + [artist]
     seen, cands = set(), []
-    for q in dict.fromkeys([f"{s_title} {s_artist}", f"{title} {artist}", s_title]):
+    for q in dict.fromkeys(queries):
         try:
             results = search(q)
         except Exception as e:
@@ -218,21 +253,24 @@ def netease_find(title: str, artist: str, duration: float,
             if r["id"] in seen:
                 continue
             seen.add(r["id"])
-            a_sim = max(artist_similarity(artist, r["artist"]), artist_similarity(s_artist, r["artist"]))
+            a_sim = max(artist_similarity(n, r["artist"]) for n in names)
             t_sim = max(_title_similarity(title, r["name"]), _title_similarity(s_title, r["name"]))
             dd = abs(r["duration"] - duration) if duration and r["duration"] else 0.0
-            if a_sim >= 0.5 and t_sim >= 0.6 and dd <= SYNC_TOLERANCE:
-                cands.append(((dd, -t_sim, -a_sim), r))
-        if cands:
+            if a_sim >= 0.5 and dd <= SYNC_TOLERANCE and (t_sim >= 0.6 or (romaji and duration)):
+                cands.append(((t_sim < 0.6, dd, -t_sim, -a_sim), r))
+        if cands and not romaji:
             break
-    for _, r in sorted(cands, key=lambda c: c[0])[:3]:
+    for _, r in sorted(cands, key=lambda c: c[0])[:8 if romaji else 3]:
         try:
             lines = clean_netease_lines(parse_lrc(lyric(r["id"])))
+            if sum(1 for _, w in lines if w) < 3:  # want real lines, not just "纯音乐"
+                continue
+            if romaji and not same(lines, romaji):
+                continue
         except Exception as e:
             log.warning("NetEase lyric %s failed: %s", r["id"], e)
             continue
-        if sum(1 for _, w in lines if w) >= 3:  # a handful of real lines, not just "纯音乐"
-            return {"kind": "synced", "lines": lines, "source": f"NetEase #{r['id']}"}
+        return {"kind": "synced", "lines": lines, "source": f"NetEase #{r['id']}"}
     return None
 
 
@@ -240,32 +278,42 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
                 search=lrclib_search, fallbacks=()) -> dict:
     """Returns {'kind': synced|plain|instrumental|none, 'lines': [...], 'source': str}.
     `fallbacks` are other sources (like netease_find) tried in order when LRCLIB
-    has no synced lyrics; LRCLIB's plain/instrumental result is used only after them."""
+    has no synced lyrics; LRCLIB's plain/instrumental result is used only after them.
+    Romaji is used only if no source has the song in Japanese script."""
     strict = [{"track_name": title, "artist_name": artist}]
     loose = [{"q": f"{title} {artist}"}, {"q": title}]
     if alt_title and alt_title != title:
         strict.append({"track_name": alt_title, "artist_name": artist})
         loose.append({"q": alt_title})
-    fallback = (None, None)
+    fallback, romaji = (None, None), None
     for params, need_artist in [(p, False) for p in strict] + [(p, True) for p in loose]:
         try:
-            kind, rec = pick_best(search(params), artist, duration, need_artist)
+            results = [(r, parse_lrc(r.get("syncedLyrics") or "")) for r in search(params) or []]
         except Exception as e:  # one failed query should not stop the others
             log.warning("LRCLIB search %s failed: %s", params, e)
             continue
-        if kind == "synced":
-            return {"kind": "synced", "lines": parse_lrc(rec["syncedLyrics"]),
-                    "source": f"LRCLIB #{rec.get('id')}"}
-        if kind and fallback[0] is None:
-            fallback = (kind, rec)
+        for want_romaji in (False, True):
+            group = [r for r, lines in results if is_romaji(lines) == want_romaji]
+            kind, rec = pick_best(group, artist, duration, need_artist)
+            if kind == "synced":
+                res = {"kind": "synced", "lines": parse_lrc(rec["syncedLyrics"]),
+                       "source": f"LRCLIB #{rec.get('id')}"}
+                if not want_romaji:
+                    return res
+                romaji = romaji or res
+            elif kind and fallback[0] is None:
+                fallback = (kind, rec)
     for other in fallbacks:
         try:
-            res = other(title, artist, duration)
+            res = other(title, artist, duration, romaji["lines"] if romaji else None)
         except Exception as e:
             log.warning("%s failed: %s", getattr(other, "__name__", other), e)
             continue
-        if res:
+        if res and not is_romaji(res["lines"]):
             return res
+        romaji = romaji or res
+    if romaji:
+        return romaji
     kind, rec = fallback
     if kind is None:
         return {"kind": "none", "lines": [], "source": ""}
@@ -399,6 +447,49 @@ def layout_ruby(segs, measure, measure_ruby, wrap: int) -> list[list[tuple]]:
                 rows[-1].append((x, w, tok, yomi))
                 x += w
     return rows
+
+
+# ------------------------------------------- same song, other script? ---
+_KANA_ROMAJI = {k: c + v for c, row in {
+    "": "あいうえお", "k": "かきくけこ", "g": "がぎぐげご", "s": "さしすせそ", "z": "ざじずぜぞ", "t": "たちつてと",
+    "d": "だぢづでど", "n": "なにぬねの", "h": "はひふへほ", "b": "ばびぶべぼ", "p": "ぱぴぷぺぽ", "m": "まみむめも",
+    "r": "らりるれろ"}.items() for k, v in zip(row, "aiueo")}
+_KANA_ROMAJI.update({"し": "shi", "じ": "ji", "ち": "chi", "ぢ": "ji", "つ": "tsu", "づ": "zu", "ふ": "fu", "や": "ya",
+                     "ゆ": "yu", "よ": "yo", "わ": "wa", "を": "o", "ん": "n", "ゔ": "vu", "っ": "", "ー": ""})
+_SMALL_KANA = {"ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o", "ゃ": "ya", "ゅ": "yu", "ょ": "yo"}
+
+
+def kana_to_romaji(s: str) -> str:
+    out = ""
+    for c in to_hiragana(s):
+        if c in _SMALL_KANA:  # きゃ -> kya, しゃ -> sha, ふぁ -> fa
+            out, small = out[:-1], _SMALL_KANA[c]
+            out += small[-1] if out.endswith(("sh", "ch", "j")) else small
+        else:
+            out += _KANA_ROMAJI.get(c, c)
+    return out
+
+
+def sound_key(romaji: str) -> str:
+    """Letters only, with the spelling differences between romaji styles removed."""
+    s = romaji.lower().translate(str.maketrans("āīūēōâîûêô", "aiueoaiueo"))
+    s = re.sub(r"[^a-z]", "", s).replace("wo", "o").replace("ou", "o")
+    return re.sub(r"(.)\1+", r"\1", s)
+
+
+def same_song(lines, romaji, analyze=windows_yomi) -> bool:
+    """Do these Japanese lyrics sound like the given romaji lyrics? Measured on real
+    songs: the same song shares over 0.9 of its 5-letter pieces, others 0.1 or less."""
+    def pieces(text):
+        key = sound_key(text)
+        return {key[i:i + 5] for i in range(len(key) - 4)}
+    texts = [w for _, w in lines if w]
+    if not texts or not is_japanese(lines):
+        return False
+    kana = " ".join(yomi if yomi and re.search(_KANJI, word) else word
+                    for words in analyze(texts) for word, yomi in words)
+    a, b = pieces(kana_to_romaji(kana)), pieces(" ".join(w for _, w in romaji))
+    return len(a & b) >= 0.5 * max(1, min(len(a), len(b)))
 
 
 # ------------------------------------------------------- media sessions ---
