@@ -5,7 +5,8 @@ Song + playback position come from Windows' media controls (the media flyout
 you see when pressing a volume key), read by smtc_feed.ps1. Works with Pear
 Desktop (YouTube Music desktop app) and YouTube Music in Edge; no API server.
 Lyrics come from LRCLIB (https://lrclib.net); when it has no synced lyrics,
-NetEase Cloud Music is tried next.
+NetEase Cloud Music is tried next. Japanese lyrics are shown entirely in
+katakana, using the analyzer built into Windows (yomi.ps1).
 
 Drag the dotted grip in the top-right corner to move it (right-click it for a menu).
 Hover over the cover for previous / play-pause / next buttons.
@@ -41,6 +42,7 @@ NETEASE = os.environ.get("LYRICS_HUD_NETEASE", "https://music.163.com")
 USER_AGENT = "lyrics-hud/1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEED_SCRIPT = os.path.join(HERE, "smtc_feed.ps1")
+YOMI_SCRIPT = os.path.join(HERE, "yomi.ps1")
 FEED_OVERRIDE = os.environ.get("LYRICS_HUD_FEED")  # test only: a .py that prints fake sessions
 SETTINGS_PATH = os.environ.get("LYRICS_HUD_SETTINGS", os.path.join(HERE, "settings.json"))
 LOG_PATH = os.path.join(HERE, "lyrics_hud.log")
@@ -48,7 +50,8 @@ DEFAULTS = {"x": None, "y": 60, "width": 760, "alpha": 0.80, "offset": 0.0,
             "font_size": 20, "show_grip": True,
             "auto_hide": True,         # hide while nothing is playing
             "hide_after": 10,          # ...after this many seconds
-            "music_apps_only": True}   # follow YouTube Music only, not other players/videos
+            "music_apps_only": True,   # follow YouTube Music only, not other players/videos
+            "katakana": True}          # show Japanese lyrics in katakana
 # App ids that are YouTube Music: Pear Desktop, and the YouTube Music web app in Edge.
 YTM_APP_HINTS = ("youtube-music", "cinhimbnkkaeohfgghhklpknlkffjgod")
 
@@ -269,6 +272,65 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
     return {"kind": kind, "lines": [], "source": f"LRCLIB #{rec.get('id')}"}
 
 
+# ----------------------------------------------- Japanese -> katakana ---
+_KANJI = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3005\u3006]")
+_ENDS_HIRAGANA = re.compile(r"[\u3041-\u309e]$")
+_STARTS_PHRASE = re.compile(r"[\u30a1-\u30fa\u3400-\u9fff\uf900-\ufaff]")  # katakana or kanji
+
+
+def to_katakana(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" or c in "ゝゞ" else c for c in s)
+
+
+def is_japanese(lines) -> bool:
+    """Real Japanese, not a Chinese song with a decorative の here and there."""
+    text = "".join(w for _, w in lines)
+    kana, kanji = len(_KANA.findall(text)), len(_KANJI.findall(text))
+    return kana > 0 and kana >= 0.15 * (kana + kanji)
+
+
+def line_to_katakana(line: str, words) -> str:
+    """`words` = analyzer output [(text, reading), ...]. Kanji become their reading,
+    hiragana becomes katakana, anything else (English, punctuation) is kept.
+    All-katakana text is hard to read unbroken, so a space is put where a phrase
+    starts: 二人だけの空が -> フタリダケノ ソラガ."""
+    out, at, prev = [], 0, ""
+    for word, yomi in words:
+        i = line.find(word, at) if word else -1
+        if i < 0:
+            continue
+        if i > at:  # text the analyzer left out, e.g. spaces
+            prev = line[at:i]
+            out.append(to_katakana(prev))
+        if (_ENDS_HIRAGANA.search(prev) and prev not in ("お", "ご")  # お/ご: polite prefixes
+                and _STARTS_PHRASE.match(word)):
+            out.append(" ")
+        out.append(to_katakana(yomi if yomi and _KANJI.search(word) else word))
+        at, prev = i + len(word), word
+    out.append(to_katakana(line[at:]))
+    return "".join(out)
+
+
+def windows_yomi(texts: list[str]) -> list[list[tuple[str, str]]]:
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", YOMI_SCRIPT], input="\n".join(texts).encode("utf-8") + b"\n",
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+                       creationflags=0x08000000)  # no window
+    rows = r.stdout.decode("utf-8-sig").replace("\r", "").split("\n")[:-1]
+    if len(rows) != len(texts):
+        raise ValueError(f"expected {len(texts)} lines of readings, got {len(rows)}")
+    return [[tuple(w.split("\x1f", 1)) for w in row.split("\x1e") if "\x1f" in w] for row in rows]
+
+
+def katakana_lines(lines, analyze=windows_yomi) -> list[tuple[float, str]] | None:
+    """The same timed lines in katakana, or None if the song is not Japanese."""
+    if not is_japanese(lines):
+        return None
+    texts = list(dict.fromkeys(w for _, w in lines if w))
+    kana = {t: line_to_katakana(t, words) for t, words in zip(texts, analyze(texts))}
+    return [(t, kana.get(w, w)) for t, w in lines]
+
+
 # ------------------------------------------------------- media sessions ---
 def is_ytm(session: dict) -> bool:
     app = (session.get("app") or "").lower()
@@ -320,6 +382,7 @@ class State:
         self.play = Playback()
         self.raw = None
         self.cache: dict[tuple, dict] = {}
+        self.katakana = True
         self.art: dict[tuple, tuple] = {}  # song key -> (base64 PNG cover, size px)
 
     def store_art(self, sessions: list):
@@ -371,7 +434,14 @@ def fetch_lyrics(st: State, s: dict):
     except Exception as e:
         log.exception("lyrics lookup failed")
         res = {"kind": "error", "lines": [], "source": str(e)}
-    st.set_lyrics(key, res)
+    st.set_lyrics(key, res)  # show the lyrics at once; katakana replaces them a moment later
+    try:
+        kana = katakana_lines(res["lines"]) if st.katakana else None
+    except Exception as e:
+        log.warning("no katakana for %s: %s", key, e)
+        return
+    if kana:
+        st.set_lyrics(key, dict(res, lines=kana))
 
 
 def feed_command(art_px: int) -> list[str]:
@@ -970,6 +1040,7 @@ def main():
     ctl = FeedCtl(0)
     settings = load_settings()
     ctl.music_only = bool(settings["music_apps_only"])
+    st.katakana = bool(settings["katakana"])
     hud = Hud(st, settings, ctl)
     ctl.art_px = hud.art_px
     threading.Thread(target=feed_loop, args=(st, stop, ctl), daemon=True).start()

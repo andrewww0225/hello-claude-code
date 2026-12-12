@@ -1,5 +1,6 @@
 """Unit tests on fake data (no network, no window). Run: py -m unittest -v"""
 import unittest
+from unittest import mock
 
 import lyrics_hud as h
 
@@ -123,6 +124,56 @@ class NetEase(unittest.TestCase):
     def test_zh_convert(self):
         self.assertEqual(h.zh_convert("告白氣球 周杰倫", True), "告白气球 周杰伦")
         self.assertEqual(h.zh_convert("", True), "")
+
+
+class Katakana(unittest.TestCase):
+    def test_whole_line_becomes_katakana(self):
+        words = [("二人", "ふたり"), ("だけ", "だけ"), ("の", "の"), ("空", "そら"), ("が", "が"),
+                 ("広が", "ひろが"), ("る", "る"), ("夜", "よる"), ("に", "に")]
+        self.assertEqual(h.line_to_katakana("二人だけの空が広がる夜に", words), "フタリダケノ ソラガ ヒロガル ヨルニ")
+
+    def test_english_punctuation_and_spaces_are_kept(self):
+        line = "「夜」 に Hello 溶けるメディア"
+        words = [("夜", "よる"), ("missing", "x"), ("に", "に"), ("溶ける", "とける"), ("メディア", "めでぃあ")]
+        self.assertEqual(h.line_to_katakana(line, words), "「ヨル」 ニ Hello トケル メディア")
+        self.assertEqual(h.line_to_katakana("お前", [("お", "お"), ("前", "まえ")]), "オマエ")  # no space after お
+        self.assertEqual(h.line_to_katakana("さよなら", []), "サヨナラ")
+
+    def test_only_japanese_songs_are_converted(self):
+        def never(texts):
+            raise AssertionError("should not be called")
+        self.assertIsNone(h.katakana_lines([(1.0, "我聽見雨滴落在青青草地"), (2.0, "你の溫柔像羽毛")], never))
+        self.assertIsNone(h.katakana_lines([(1.0, "Hello"), (2.0, "")], never))
+        self.assertIsNone(h.katakana_lines([], never))
+
+    def test_times_are_kept_and_repeated_lines_are_asked_once(self):
+        asked = []
+        got = h.katakana_lines([(1.0, "夜に"), (2.0, ""), (3.0, "夜に")],
+                               lambda t: asked.append(t) or [[("夜", "よる"), ("に", "に")]])
+        self.assertEqual(asked, [["夜に"]])
+        self.assertEqual(got, [(1.0, "ヨルニ"), (2.0, ""), (3.0, "ヨルニ")])
+
+    def test_setting_off_or_analyzer_failure_keeps_the_original(self):
+        song = {"kind": "synced", "lines": [(1.0, "夜に")], "source": "x"}
+        s = sess(PEAR, "s", "Playing")
+
+        def boom(lines):
+            raise OSError("no analyzer")
+        for on, convert, want in [(True, lambda lines: [(1.0, "ヨルニ")], "ヨルニ"),
+                                  (True, boom, "夜に"), (False, boom, "夜に")]:
+            st = h.State()
+            st.katakana = on
+            st.feed(s)
+            with mock.patch.object(h, "find_lyrics", lambda *a, **k: song), \
+                    mock.patch.object(h, "katakana_lines", convert):
+                h.fetch_lyrics(st, s)
+            self.assertEqual(st.lyrics["lines"], [(1.0, want)])
+
+    def test_windows_analyzer(self):  # really runs yomi.ps1
+        got = h.windows_yomi(["二人だけの空", "Hello", "夜"])
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0][0], ("二人", "ふたり"))
+        self.assertEqual(got[2], [("夜", "よる")])
 
 
 PEAR = "com.github.th-ch.youtube-music"
