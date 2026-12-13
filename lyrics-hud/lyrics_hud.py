@@ -121,6 +121,19 @@ def is_romaji(lines) -> bool:
     return len(words) >= 5 and hits >= 0.6 * len(words) and len(_ROMAJI_COMMON.intersection(words)) >= 3
 
 
+def original_only(lines):
+    """Some lyrics carry romaji or a translation as a second line at the same time,
+    which would replace the Japanese line at once. Keep the Japanese one."""
+    if not is_japanese(lines):
+        return lines
+    best = {}
+    for t, w in lines:
+        rank = 0 if _KANA.search(w) else 1 if re.search(_KANJI, w) else 2 if w else 3
+        if t not in best or rank < best[t][0]:
+            best[t] = (rank, w)
+    return [(t, w) for t, (_, w) in best.items()]
+
+
 def pick_best(results, artist: str, duration: float, need_artist: bool = False):
     """Choose the best LRCLIB result. Returns (kind, record) or (None, None).
     kind: 'synced' | 'instrumental' | 'plain'."""
@@ -290,7 +303,7 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
     fallback, romaji = (None, None), None
     for params, need_artist in [(p, False) for p in strict] + [(p, True) for p in loose]:
         try:
-            results = [(r, parse_lrc(r.get("syncedLyrics") or "")) for r in search(params) or []]
+            results = [(r, original_only(parse_lrc(r.get("syncedLyrics") or ""))) for r in search(params) or []]
         except Exception as e:  # one failed query should not stop the others
             log.warning("LRCLIB search %s failed: %s", params, e)
             continue
@@ -298,7 +311,7 @@ def find_lyrics(title: str, artist: str, duration: float, alt_title: str = "",
             group = [r for r, lines in results if is_romaji(lines) == want_romaji]
             kind, rec = pick_best(group, artist, duration, need_artist)
             if kind == "synced":
-                res = {"kind": "synced", "lines": parse_lrc(rec["syncedLyrics"]),
+                res = {"kind": "synced", "lines": original_only(parse_lrc(rec["syncedLyrics"])),
                        "source": f"LRCLIB #{rec.get('id')}"}
                 if not want_romaji:
                     return res

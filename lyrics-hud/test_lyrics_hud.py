@@ -166,6 +166,17 @@ class Romaji(unittest.TestCase):
         self.assertIsNone(find(None))  # nothing to compare with: title must match
         self.assertEqual(asked, [])
 
+    def test_second_language_at_the_same_time_is_dropped(self):
+        japanese = "[00:01.00]無敵の笑顔で\n[00:02.00]天才的\n[00:03.00](You're my savior)\n[00:04.00]\n"
+        romaji = "[00:01.00]Muteki no egao de\n[00:02.00]Tensaiteki\n[00:03.00](You're my savior)\n[00:04.00]\n"
+        want = h.parse_lrc(japanese)
+        for text in (japanese + romaji, romaji + japanese):  # either one may come first
+            got = h.find_lyrics("アイドル", "YOASOBI", 213, search=lambda p, text=text: [
+                {"id": 1, "artistName": "YOASOBI", "duration": 213, "syncedLyrics": text}])
+            self.assertEqual(got["lines"], want)
+        chinese = [(1.0, "我聽見雨滴"), (1.0, "I hear the rain"), (2.0, "青青草地")]
+        self.assertEqual(h.original_only(chinese), chinese)  # other songs are left alone
+
     def test_kana_to_romaji(self):
         self.assertEqual(h.kana_to_romaji("きょうしゃしんちゃんじゃふぁティ"), "kyoushashinchanjafati")
         self.assertEqual(h.sound_key("Nee, Dāarin, hontou wo"), h.sound_key(h.kana_to_romaji("ねえ、ダーリン、ほんとうを")))
