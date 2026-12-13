@@ -25,6 +25,7 @@ import bisect
 import ctypes
 import ctypes.wintypes as wt
 import difflib
+import functools
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ USER_AGENT = "lyrics-hud/1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FEED_SCRIPT = os.path.join(HERE, "smtc_feed.ps1")
 YOMI_SCRIPT = os.path.join(HERE, "yomi.ps1")
+ENGLISH_LIST = os.path.join(HERE, "katakana_en.tsv")
 FEED_OVERRIDE = os.environ.get("LYRICS_HUD_FEED")  # test only: a .py that prints fake sessions
 SETTINGS_PATH = os.environ.get("LYRICS_HUD_SETTINGS", os.path.join(HERE, "settings.json"))
 LOG_PATH = os.path.join(HERE, "lyrics_hud.log")
@@ -409,6 +411,99 @@ def line_ruby(line: str, words) -> list[tuple[str, str]]:
     return segs
 
 
+# Katakana: the English word it comes from, or else its sound in Latin letters.
+_KATAKANA_RUN = re.compile(r"([\u30a1-\u30f4\u30f7-\u30fa][\u30a1-\u30f4\u30f7-\u30fa\u30fc]*)")
+_MACRON = dict(zip("aiueo", "āīūēō"))
+MAX_PIECE = 8  # kana per piece when a long run is only sounds, so it can still wrap
+
+
+@functools.lru_cache(maxsize=None)
+def english_words() -> dict:
+    """katakana_en.tsv as {katakana: English}; "" = known, but not English."""
+    try:
+        with open(ENGLISH_LIST, encoding="utf-8") as f:
+            return dict(line.rstrip("\n").split("\t", 1) for line in f if "\t" in line and line[0] != "#")
+    except OSError as e:
+        log.warning("no English word list: %s", e)
+        return {}
+
+
+def split_katakana(kana: str, table: dict, most: int = 3) -> list[tuple[str, str]]:
+    """[(katakana, English)] if the whole run is English words, else []:
+    ラブソング -> ラブ love, ソング song. The fewest, longest words win."""
+    if kana in table:
+        return [(kana, table[kana])] if table[kana] else []
+    other = kana[:-1] if kana[-1:] == "ー" else kana + "ー"  # モラリティ is also written モラリティー
+    if len(kana) > 3 and table.get(other):
+        return [(kana, table[other])]
+    best = []
+    for i in range(len(kana) - 2, 1, -1) if most > 1 else ():
+        if table.get(kana[:i]) and kana[i] not in "ーッンァィゥェォャュョ":
+            rest = split_katakana(kana[i:], table, most - 1)
+            if rest and (not best or len(rest) + 1 < len(best)):
+                best = [(kana[:i], table[kana[:i]])] + rest
+    return best
+
+
+def romaji_of(kana: str) -> str:
+    """Hepburn romaji to read along with: チックタック -> chikkutakku, コーヒー -> kōhī."""
+    s = to_hiragana(kana)
+    for pair, latin in (("うぃ", "wi"), ("うぇ", "we"), ("うぉ", "wo"), ("いぇ", "ye")):
+        s = s.replace(pair, latin)
+    out, double = "", False
+    for part in re.split("([っー])", s):
+        if part == "っ":
+            double = True
+        elif part == "ー":
+            out = out[:-1] + _MACRON.get(out[-1:], out[-1:])
+        elif part:
+            r = kana_to_romaji(part)
+            if double and r[0] not in "aiueo":
+                r = ("t" if r.startswith("ch") else r[0]) + r
+            out, double = out + r, False
+    return out
+
+
+def katakana_ruby(run: str, table: dict) -> list[tuple[str, str]]:
+    pieces = split_katakana(run, table)
+    if pieces:
+        return pieces
+    half = run[:len(run) // 2]
+    if len(half) > 1 and run == half * 2:  # ダメダメ, キラキラ
+        return katakana_ruby(half, table) * 2
+    if len(run) > MAX_PIECE:  # several words in a row: pick out the ones we know
+        for size in range(len(run) - 1, 2, -1):
+            for i in range(len(run) - size + 1):
+                a, word, b = run[:i], run[i:i + size], run[i + size:]
+                if table.get(word) and not re.match("[ァィゥェォャュョッーン]", b):
+                    return ((katakana_ruby(a, table) if a else []) + [(word, table[word])]
+                            + (katakana_ruby(b, table) if b else []))
+    pieces = [""]
+    for kana in re.findall(r".[ァィゥェォャュョッーン]*", run):
+        if pieces[-1] and len(pieces[-1] + kana) > MAX_PIECE:
+            pieces.append("")
+        pieces[-1] += kana
+    return [(p, romaji_of(p)) for p in pieces]
+
+
+def add_latin(segs, table: dict) -> list[tuple[str, str]]:
+    """Put English or romaji over the katakana in a line's plain pieces."""
+    out, plain = [], ""
+    for text, yomi in list(segs) + [("", "end")]:
+        if not yomi:  # the analyzer may cut inside a katakana word: join first
+            plain += text
+            continue
+        for part in _KATAKANA_RUN.split(plain):
+            if _KATAKANA_RUN.fullmatch(part):
+                out += katakana_ruby(part, table)
+            elif part:
+                out.append((part, ""))
+        plain = ""
+        if text:
+            out.append((text, yomi))
+    return out
+
+
 def windows_yomi(texts: list[str]) -> list[list[tuple[str, str]]]:
     r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-File", YOMI_SCRIPT], input="\n".join(texts).encode("utf-8") + b"\n",
@@ -425,7 +520,7 @@ def find_ruby(lines, analyze=windows_yomi) -> dict:
     if not is_japanese(lines):
         return {}
     texts = list(dict.fromkeys(w for _, w in lines if w))
-    return {t: line_ruby(t, words) for t, words in zip(texts, analyze(texts))}
+    return {t: add_latin(line_ruby(t, words), english_words()) for t, words in zip(texts, analyze(texts))}
 
 
 def layout_ruby(segs, measure, measure_ruby, wrap: int) -> list[list[tuple]]:

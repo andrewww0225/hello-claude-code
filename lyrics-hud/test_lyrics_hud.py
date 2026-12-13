@@ -178,6 +178,53 @@ class Romaji(unittest.TestCase):
         self.assertFalse(h.same_song([], romaji))
 
 
+class Katakana(unittest.TestCase):
+    TABLE = {"ラブ": "love", "ソング": "song", "アル": "Al", "バイト": "byte", "アルバイト": "", "メディア": "media"}
+
+    def test_english_if_it_is_an_english_word_else_romaji(self):
+        def look(s):
+            return h.katakana_ruby(s, self.TABLE)
+        self.assertEqual(look("メディア"), [("メディア", "media")])
+        self.assertEqual(look("ラブソング"), [("ラブ", "love"), ("ソング", "song")])
+        self.assertEqual(look("アルバイト"), [("アルバイト", "arubaito")])  # known not to be English: not Al + byte
+        self.assertEqual(look("ダメダメ"), [("ダメ", "dame"), ("ダメ", "dame")])
+        self.assertEqual(look("ッ"), [("ッ", "")])
+        self.assertEqual(look("メディアー"), [("メディアー", "media")])  # with or without the last ー
+
+    def test_romaji(self):
+        for kana, want in [("チックタック", "chikkutakku"), ("コーヒー", "kōhī"), ("マッチャ", "matcha"), ("ウィ", "wi"),
+                           ("シャボン", "shabon"), ("ヴァ", "va"), ("ティッ", "ti"), ("ー", "")]:
+            self.assertEqual(h.romaji_of(kana), want, kana)
+
+    def test_long_runs_can_wrap(self):
+        pieces = [p for p, _ in h.katakana_ruby("ラ" * 20, {})]
+        self.assertEqual("".join(pieces), "ラ" * 20)
+        self.assertLessEqual(max(map(len, pieces)), h.MAX_PIECE)
+        self.assertFalse([p for p, _ in h.katakana_ruby("ロウモーションインパーフェクション", {}) if p[0] in "ンーッェョ"])
+
+    def test_known_words_are_picked_out_of_a_long_run(self):
+        self.assertEqual(h.katakana_ruby("ズットズットメディアヨリモ", self.TABLE),
+                         [("ズット", "zutto"), ("ズット", "zutto"), ("メディア", "media"), ("ヨリモ", "yorimo")])
+
+    def test_a_line_keeps_its_text_and_its_kanji_readings(self):
+        segs = h.add_latin([("荒", "あ"), ("らすメデ", ""), ("ィア、一ヶ月", ""), ("夜", "よる")], self.TABLE)
+        self.assertEqual(segs, [("荒", "あ"), ("らす", ""), ("メディア", "media"), ("、一ヶ月", ""), ("夜", "よる")])
+
+    def test_the_real_list(self):
+        table = h.english_words()
+        for kana, want in [("アンサー", "answer"), ("オートマティック", "automatic"), ("ナイト", "night"), ("ハート", "heart"),
+                           ("パン", "pan"), ("ダメ", "dame"), ("アルバイト", "arubaito")]:
+            self.assertEqual(h.katakana_ruby(kana, table), [(kana, want)])
+
+    def test_missing_list_falls_back_to_romaji(self):
+        h.english_words.cache_clear()
+        try:
+            with mock.patch.object(h, "ENGLISH_LIST", "no such file"), self.assertLogs(h.log, "WARNING"):
+                self.assertEqual(h.katakana_ruby("アンサー", h.english_words()), [("アンサー", "ansā")])
+        finally:
+            h.english_words.cache_clear()
+
+
 class Furigana(unittest.TestCase):
     def test_reading_goes_only_over_the_kanji(self):
         self.assertEqual(h.word_ruby("溶け", "とけ"), [("溶", "と"), ("け", "")])
