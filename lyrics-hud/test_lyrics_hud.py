@@ -126,6 +126,116 @@ class NetEase(unittest.TestCase):
         self.assertEqual(h.zh_convert("", True), "")
 
 
+ROMAJI = ("[00:01.00]Nee, daarin, watashi no koto, hontou ni aishite kuremasu ka?\n"
+          "[00:05.00]Ootomatikku na kiken shingou, odori kurutte mo, zenzen ii yo\n")
+
+
+class Romaji(unittest.TestCase):
+    def test_detection(self):
+        self.assertTrue(h.is_romaji(h.parse_lrc(ROMAJI)))
+        for other in ["I can make it to the top, no one is here to save me tonight", "ねえ ダーリン watashi no koto wa kimi ni",
+                      "我聽見雨滴落在青青草地", "Te quiero mucho mi amor, no me dejes solo", "Geudaereul saranghae naneun neoreul", ""]:
+            self.assertFalse(h.is_romaji([(0.0, other)]), other)
+
+    def test_japanese_script_is_preferred_and_romaji_is_the_last_resort(self):
+        latin = dict(rec(1, "natori", 219), syncedLyrics=ROMAJI)
+        jp = dict(rec(2, "natori", 221), syncedLyrics="[00:01.00]ねぇ、ダーリン")
+        net = {"kind": "synced", "lines": [(1.0, "ねぇ、ダーリン")], "source": "NetEase #1"}
+
+        def find(results, other):
+            return h.find_lyrics("Puppet", "natori", 219, search=lambda p: results, fallbacks=(lambda *a: other,))["source"]
+        self.assertEqual(find([latin, jp], net), "LRCLIB #2")  # even though romaji fits the length better
+        self.assertEqual(find([latin], net), "NetEase #1")
+        self.assertEqual(find([latin], None), "LRCLIB #1")
+
+    def test_finds_the_japanese_version_under_another_title_and_artist(self):
+        songs = {"Osmanthus natori": [ne(1, "Osmanthus", "Kiho", 276.906)],     # same title and length, other song
+                 "なとり": [ne(2, "ターミナル", "なとり", 277.0), ne(3, "金木犀", "なとり", 276.851),
+                          ne(4, "劇場", "なとり", 240.674)]}
+        asked = []
+
+        def find(romaji, same=lambda lines, r: lines[0][1] == "歌3"):
+            asked.clear()
+            return h.netease_find("Osmanthus", "natori", 276.77, romaji, search=lambda q: songs.get(q, []),
+                                  lyric=lambda i: asked.append(i) or f"[00:01.00]歌{i}\n[00:02.00]の\n[00:03.00]は\n",
+                                  artists=lambda a: ["なとり"], same=same)
+        self.assertEqual(find([(1.0, "romaji")])["source"], "NetEase #3")
+        self.assertNotIn(1, asked)  # other artist
+        self.assertNotIn(4, asked)  # other length
+        self.assertIsNone(find([(1.0, "romaji")], same=lambda *a: False))  # lyrics differ: not used
+        self.assertIsNone(find(None))  # nothing to compare with: title must match
+        self.assertEqual(asked, [])
+
+    def test_second_language_at_the_same_time_is_dropped(self):
+        japanese = "[00:01.00]無敵の笑顔で\n[00:02.00]天才的\n[00:03.00](You're my savior)\n[00:04.00]\n"
+        romaji = "[00:01.00]Muteki no egao de\n[00:02.00]Tensaiteki\n[00:03.00](You're my savior)\n[00:04.00]\n"
+        want = h.parse_lrc(japanese)
+        for text in (japanese + romaji, romaji + japanese):  # either one may come first
+            got = h.find_lyrics("アイドル", "YOASOBI", 213, search=lambda p, text=text: [
+                {"id": 1, "artistName": "YOASOBI", "duration": 213, "syncedLyrics": text}])
+            self.assertEqual(got["lines"], want)
+        chinese = [(1.0, "我聽見雨滴"), (1.0, "I hear the rain"), (2.0, "青青草地")]
+        self.assertEqual(h.original_only(chinese), chinese)  # other songs are left alone
+
+    def test_kana_to_romaji(self):
+        self.assertEqual(h.kana_to_romaji("きょうしゃしんちゃんじゃふぁティ"), "kyoushashinchanjafati")
+        self.assertEqual(h.sound_key("Nee, Dāarin, hontou wo"), h.sound_key(h.kana_to_romaji("ねえ、ダーリン、ほんとうを")))
+
+    def test_same_song_compares_the_sound(self):  # really runs yomi.ps1
+        romaji = h.parse_lrc(ROMAJI)
+        self.assertTrue(h.same_song([(1.0, "ねぇ、ダーリン、私のこと、本当に愛してくれますか？"),
+                                     (5.0, "オートマティックな危険信号、踊り狂っても、全然いいよ")], romaji))
+        self.assertFalse(h.same_song([(1.0, "沈むように溶けてゆくように"), (2.0, "二人だけの空が広がる夜に")], romaji))
+        self.assertFalse(h.same_song([], romaji))
+
+
+class Katakana(unittest.TestCase):
+    TABLE = {"ラブ": "love", "ソング": "song", "アル": "Al", "バイト": "byte", "アルバイト": "", "メディア": "media"}
+
+    def test_english_if_it_is_an_english_word_else_romaji(self):
+        def look(s):
+            return h.katakana_ruby(s, self.TABLE)
+        self.assertEqual(look("メディア"), [("メディア", "media")])
+        self.assertEqual(look("ラブソング"), [("ラブ", "love"), ("ソング", "song")])
+        self.assertEqual(look("アルバイト"), [("アルバイト", "arubaito")])  # known not to be English: not Al + byte
+        self.assertEqual(look("ダメダメ"), [("ダメ", "dame"), ("ダメ", "dame")])
+        self.assertEqual(look("ッ"), [("ッ", "")])
+        self.assertEqual(look("メディアー"), [("メディアー", "media")])  # with or without the last ー
+
+    def test_romaji(self):
+        for kana, want in [("チックタック", "chikkutakku"), ("コーヒー", "kōhī"), ("マッチャ", "matcha"), ("ウィ", "wi"),
+                           ("シャボン", "shabon"), ("ヴァ", "va"), ("ティッ", "ti"), ("ー", "")]:
+            self.assertEqual(h.romaji_of(kana), want, kana)
+
+    def test_long_runs_can_wrap(self):
+        pieces = [p for p, _ in h.katakana_ruby("ラ" * 20, {})]
+        self.assertEqual("".join(pieces), "ラ" * 20)
+        self.assertLessEqual(max(map(len, pieces)), h.MAX_PIECE)
+        self.assertFalse([p for p, _ in h.katakana_ruby("ロウモーションインパーフェクション", {}) if p[0] in "ンーッェョ"])
+
+    def test_known_words_are_picked_out_of_a_long_run(self):
+        self.assertEqual(h.katakana_ruby("ズットズットメディアヨリモ", self.TABLE),
+                         [("ズット", "zutto"), ("ズット", "zutto"), ("メディア", "media"), ("ヨリモ", "yorimo")])
+
+    def test_a_line_keeps_its_text_and_its_kanji_readings(self):
+        segs = h.add_latin([("荒", "あ"), ("らすメデ", ""), ("ィア、一ヶ月", ""), ("夜", "よる")], self.TABLE)
+        self.assertEqual(segs, [("荒", "あ"), ("らす", ""), ("メディア", "media"), ("、一ヶ月", ""), ("夜", "よる")])
+
+    def test_the_real_list(self):
+        table = h.english_words()
+        for kana, want in [("アンサー", "answer"), ("オートマティック", "automatic"), ("ナイト", "night"), ("ハート", "heart"),
+                           ("パン", "pan"), ("ダメ", "dame"), ("アルバイト", "arubaito")]:
+            self.assertEqual(h.katakana_ruby(kana, table), [(kana, want)])
+
+    def test_missing_list_falls_back_to_romaji(self):
+        h.english_words.cache_clear()
+        try:
+            with mock.patch.object(h, "ENGLISH_LIST", "no such file"), self.assertLogs(h.log, "WARNING"):
+                self.assertEqual(h.katakana_ruby("アンサー", h.english_words()), [("アンサー", "ansā")])
+        finally:
+            h.english_words.cache_clear()
+
+
 class Furigana(unittest.TestCase):
     def test_reading_goes_only_over_the_kanji(self):
         self.assertEqual(h.word_ruby("溶け", "とけ"), [("溶", "と"), ("け", "")])
