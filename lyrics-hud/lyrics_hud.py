@@ -50,8 +50,9 @@ SETTINGS_PATH = os.environ.get("LYRICS_HUD_SETTINGS", os.path.join(HERE, "settin
 LOG_PATH = os.path.join(HERE, "lyrics_hud.log")
 DEFAULTS = {"x": None, "y": 60, "width": 760, "alpha": 0.80, "offset": 0.0,
             "font_size": 20, "show_grip": True,
-            "auto_hide": True,         # hide while nothing is playing
+            "auto_hide": True,         # hide when the player is closed
             "hide_after": 10,          # ...after this many seconds
+            "hide_when_paused": False, # also hide that long after a pause
             "music_apps_only": True,   # follow YouTube Music only, not other players/videos
             "furigana": True}          # small kana readings above kanji in Japanese lyrics
 # App ids that are YouTube Music: Pear Desktop, and the YouTube Music web app in Edge.
@@ -628,9 +629,15 @@ class Playback:
         return min(p, self.end) if self.end > 0 else p
 
 
+def is_active(loaded: bool, playing: bool, last_active, hide_when_paused: bool) -> bool:
+    """A paused song keeps the HUD up, but only one that has played since the HUD was
+    last hidden: a player that opens with a paused song does not make it pop up."""
+    return loaded and (playing or (last_active is not None and not hide_when_paused))
+
+
 def should_show(last_active, now: float, auto_hide: bool, hide_after: float) -> bool:
-    """Auto-hide rule: visible while playing and for `hide_after` seconds after;
-    `last_active` is when music was last seen playing (None = not since start)."""
+    """Auto-hide rule: visible while active (see is_active) and for `hide_after`
+    seconds after; `last_active` is when that last was (None = not since start)."""
     if not auto_hide:
         return True
     return last_active is not None and now - last_active <= hide_after
@@ -1133,11 +1140,14 @@ class Hud:
 
     def update_auto_hide(self):
         with self.st.lock:
-            active = self.st.status is None and self.st.play.playing
+            loaded, playing = self.st.status is None, self.st.play.playing
+        active = is_active(loaded, playing, self.last_active, self.s["hide_when_paused"])
         now = time.monotonic()
         if active:
             self.last_active = now
         auto = not should_show(self.last_active, now, self.s["auto_hide"], self.s["hide_after"])
+        if auto:
+            self.last_active = None
         if auto != self.auto_hidden:
             self.auto_hidden = auto
             self.apply_style()

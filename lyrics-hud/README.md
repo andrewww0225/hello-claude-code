@@ -15,7 +15,7 @@
 
 ## 使用方式
 - **開機自動啟動**：開始功能表的「啟動」資料夾裡有一個 `Lyrics HUD` 捷徑（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`）。不想讓它開機自動跑，刪掉這個捷徑就好。
-- **自動隱藏**：沒在播音樂時看不到它。YouTube Music 開始播歌就會出現，暫停或關掉 App 10 秒後自動隱藏。
+- **自動隱藏**：YouTube Music 開始播歌就會出現，暫停時會留著，關掉 App 10 秒後自動隱藏。暫停時想先收起來，按 Ctrl+Alt+H。
 - **只跟著 YouTube Music**：只看 YouTube Music 桌面版，Edge 裡的影片或其他播放器在播放時都不會讓它跳出來。
 - 手動啟動：`pyw "C:\Claude Code\lyrics-hud\lyrics_hud.py"`（已經開著的話不會再多開一個）
 - 遊戲的顯示模式要設成「無邊框視窗」或「視窗化」。如果是獨佔全螢幕，懸浮視窗會被遊戲蓋掉。
@@ -23,8 +23,9 @@
 ## 設定（settings.json，改完要重新啟動程式）
 | 設定 | 預設 | 說明 |
 |---|---|---|
-| `auto_hide` | `true` | 沒播音樂時自動隱藏 |
-| `hide_after` | `10` | 暫停多少秒後隱藏 |
+| `auto_hide` | `true` | 關掉 YouTube Music 後自動隱藏 |
+| `hide_after` | `10` | 關掉多少秒後隱藏 |
+| `hide_when_paused` | `false` | 改成 `true` 的話，暫停時也會在 `hide_after` 秒後隱藏 |
 | `music_apps_only` | `true` | 只跟著 YouTube Music；改成 `false` 會跟著任何正在播放的程式 |
 | `furigana` | `true` | 日文歌詞的漢字上方標小字讀音 |
 | `alpha` | `0.8` | 卡片的不透明度（封面一律不透明） |
