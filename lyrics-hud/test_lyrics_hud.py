@@ -368,6 +368,38 @@ class AutoHide(unittest.TestCase):
         self.assertFalse(h.should_show(85.0, 100.0, True, 10))   # paused 15 s ago: hidden
         self.assertTrue(h.should_show(None, 100.0, False, 10))   # auto-hide off: always visible
 
+    def test_stays_while_paused_and_hides_after_the_player_closes(self):
+        class Fake:
+            def __init__(self, **settings):
+                self.st, self.last_active, self.auto_hidden = h.State(), None, True
+                self.s = dict(h.DEFAULTS, **settings)
+
+            def apply_style(self):
+                pass
+
+            def visible(self, at, status):
+                """status: Playing, Paused, or None when the player is closed"""
+                if status:
+                    self.st.feed(sess(PEAR, "s", status))
+                else:
+                    self.st.status = "closed"
+                with mock.patch.object(h.time, "monotonic", lambda: at):
+                    h.Hud.update_auto_hide(self)
+                return not self.auto_hidden
+
+        hud = Fake()
+        self.assertFalse(hud.visible(0, "Paused"))     # nothing played yet
+        self.assertTrue(hud.visible(1, "Playing"))
+        self.assertTrue(hud.visible(5000, "Paused"))   # paused for a long time
+        self.assertTrue(hud.visible(5009, None))       # player closed 9 s ago
+        self.assertFalse(hud.visible(5011, None))
+        self.assertFalse(hud.visible(5012, "Paused"))  # opened again, not played yet
+        self.assertTrue(hud.visible(5013, "Playing"))
+        hud = Fake(hide_when_paused=True)
+        self.assertTrue(hud.visible(1, "Playing"))
+        self.assertTrue(hud.visible(10, "Paused"))
+        self.assertFalse(hud.visible(12, "Paused"))
+
     def test_music_apps_only_filter_ignores_edge_video(self):
         sessions = [sess("MSEdge", "video", "Playing"), sess(PEAR, "song", "Paused")]
         picked = h.pick_session([x for x in sessions if h.is_ytm(x)])
